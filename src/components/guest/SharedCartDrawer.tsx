@@ -17,6 +17,8 @@ interface SharedCartDrawerProps {
     isOpen: boolean;
     onClose: () => void;
     onOrderPlaced: (orderId: string) => void;
+    /** Server says the cart is empty although the drawer shows items: the browser's copy is stale. */
+    onCartOutOfSync?: () => void;
 }
 
 export function SharedCartDrawer({
@@ -30,6 +32,7 @@ export function SharedCartDrawer({
     isOpen,
     onClose,
     onOrderPlaced,
+    onCartOutOfSync,
 }: SharedCartDrawerProps) {
     const [isUpdating, startUpdateTransition] = useTransition();
     const [isPlacing, startPlaceTransition] = useTransition();
@@ -63,6 +66,10 @@ export function SharedCartDrawer({
             if (res.success && res.data) {
                 onOrderPlaced(res.data.orderId);
                 onClose();
+            } else if (res.error && /cart is empty/i.test(res.error)) {
+                // The order was most likely already sent (e.g. double tap or another diner): resync, don't strand the guest.
+                onCartOutOfSync?.();
+                setError('This cart was already ordered or cleared. Check Track Order for its status.');
             } else {
                 setError(res.error || 'Failed to place order. Please try again.');
             }

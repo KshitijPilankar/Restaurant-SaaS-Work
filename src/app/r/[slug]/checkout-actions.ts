@@ -2,7 +2,7 @@
 
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { PaymentMethod, PaymentStatus } from '@/types/database';
-import { recomputeTableStatus } from '@/lib/table-lifecycle';
+import { recomputeTableStatus, revalidateTenantSurfaces } from '@/lib/table-lifecycle';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -204,5 +204,6 @@ export async function submitGuestReview(
         return { success: false, error: error.message };
     }
 
+    await revalidateTenantSurfaces(input.restaurantId);
     return { success: true };
 }

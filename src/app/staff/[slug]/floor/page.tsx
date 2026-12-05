@@ -62,7 +62,7 @@ export default async function FloorPage({ params }: FloorPageProps) {
             .order('table_code', { ascending: true }),
         supabaseAdmin
             .from('orders')
-            .select('*, order_items(*)')
+            .select('*, order_items!order_items_order_id_fkey(*)')
             .eq('restaurant_id', rest.id)
             .in('status', ['PENDING_APPROVAL', 'IN_KITCHEN', 'ON_HOLD', 'READY', 'SERVED'])
             .order('created_at', { ascending: false })
@@ -91,6 +91,10 @@ export default async function FloorPage({ params }: FloorPageProps) {
             .order('created_at', { ascending: false })
             .limit(50),
     ]);
+
+    if (ordersRes.error) {
+        console.error('Failed to load orders:', ordersRes.error);
+    }
 
     let initialIncidents: DishIncident[] = [];
     try {

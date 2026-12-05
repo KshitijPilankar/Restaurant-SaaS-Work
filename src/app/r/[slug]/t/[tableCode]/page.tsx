@@ -115,12 +115,14 @@ export default async function GuestTablePage({ params }: TablePageProps) {
                     .order('created_at', { ascending: true }),
                 supabaseAdmin
                     .from('orders')
-                    .select('*, order_items(*)')
+                    .select('*, order_items!order_items_order_id_fkey(*)')
                     .eq('restaurant_id', rest.id)
                     .eq('session_id', activeSess.id)
                     .order('created_at', { ascending: false }),
             ]);
 
+            if (ordersRes.error) console.error('Failed to load guest orders:', ordersRes.error);
+            if (cartRes.error) console.error('Failed to load guest cart:', cartRes.error);
             initialCart = (cartRes.data as CartItem[]) || [];
             initialOrders = (ordersRes.data as OrderWithItems[]) || [];
         }

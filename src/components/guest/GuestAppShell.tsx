@@ -15,6 +15,7 @@ import {
     TableGuest,
 } from '@/types/database';
 import { createClient } from '@/lib/supabase/client';
+import { useLiveRefresh } from '@/lib/use-live-refresh';
 import { GuestHeader } from '@/components/guest/GuestHeader';
 import { TableJoinModal } from '@/components/guest/TableJoinModal';
 import { MenuExplorer } from '@/components/guest/MenuExplorer';
@@ -57,6 +58,26 @@ export function GuestAppShell({
     const [cartItems, setCartItems] = useState<CartItem[]>(initialCart);
     const [orders, setOrders] = useState<OrderWithItems[]>(initialOrders);
 
+    // Live refresh (Realtime / focus / slow poll) re-fetches server props; fresh props replace local state,
+    // so order placement, approvals, KDS progress and payment status show up without a manual reload.
+    useLiveRefresh({
+        restaurantId: restaurant.id,
+        tables: ['orders', 'tables', 'table_sessions'],
+    });
+    const [prevInit, setPrevInit] = useState({ initialOrders, initialCart, initialSession });
+    if (
+        prevInit.initialOrders !== initialOrders ||
+        prevInit.initialCart !== initialCart ||
+        prevInit.initialSession !== initialSession
+    ) {
+        setPrevInit({ initialOrders, initialCart, initialSession });
+        setOrders(initialOrders);
+        setCartItems(initialCart);
+        // Never adopt a null session from a refresh (a refresh that started before the guest joined would
+        // wipe the session); closure of a session is handled by the effect below and the Realtime handler.
+        if (initialSession) setSession(initialSession);
+    }
+
     // Drawers / Modals
     const [selectedDish, setSelectedDish] = useState<MenuItem | null>(null);
     const [isDishOpen, setIsDishOpen] = useState(false);
@@ -67,8 +88,9 @@ export function GuestAppShell({
     const storageKey = `dineos_guest_${table.id}`;
 
     // Read stored guest identity on mount, verifying it matches an active server session
+    const initialSessionId = initialSession?.id ?? null;
     useEffect(() => {
-        if (!initialSession) {
+        if (!initialSessionId) {
             try {
                 localStorage.removeItem(storageKey);
             } catch {
@@ -84,7 +106,7 @@ export function GuestAppShell({
                 if (
                     parsed.guestId &&
                     parsed.guestName &&
-                    (!parsed.sessionId || parsed.sessionId === initialSession.id)
+                    (!parsed.sessionId || parsed.sessionId === initialSessionId)
                 ) {
                     setCurrentGuestId(parsed.guestId);
                     setCurrentGuestName(parsed.guestName);
@@ -95,7 +117,7 @@ export function GuestAppShell({
             // Ignore parse errors
         }
         setIsJoinModalOpen(true);
-    }, [storageKey, initialSession]);
+    }, [storageKey, initialSessionId]);
 
     // Handle joining table session
     const handleJoined = (guestId: string, guestName: string, sessionId: string) => {
@@ -472,7 +494,17 @@ export function GuestAppShell({
                         currentGuestName={currentGuestName}
                         isOpen={isCartOpen}
                         onClose={() => setIsCartOpen(false)}
-                        onOrderPlaced={() => setIsTrackerOpen(true)}
+                        onOrderPlaced={() => {
+                            // The server cleared the cart rows it ordered: mirror that locally right away,
+                            // open the tracker, and pull the new order + table status.
+                            setCartItems([]);
+                            setIsTrackerOpen(true);
+                            router.refresh();
+                        }}
+                        onCartOutOfSync={() => {
+                            setCartItems([]);
+                            router.refresh();
+                        }}
                     />
                 )}
 

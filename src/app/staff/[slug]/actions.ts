@@ -10,7 +10,7 @@ import {
     IncidentResolution,
     DishIncident,
 } from '@/types/database';
-import { recomputeTableStatus, updateTableStatusSafe } from '@/lib/table-lifecycle';
+import { recomputeTableStatus, updateTableStatusSafe, revalidateTenantSurfaces } from '@/lib/table-lifecycle';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -784,6 +784,7 @@ export async function resetTableSession(
         return { success: false, error: error.message };
     }
 
+    await revalidateTenantSurfaces(restaurantId);
     return { success: true };
 }
 

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useTransition } from 'react';
+import { useRouter } from 'next/navigation';
 import {
     Receipt,
     CreditCard,
@@ -43,6 +44,7 @@ export function BillCheckoutDrawer({
     isOpen,
     onClose,
 }: BillCheckoutDrawerProps) {
+    const router = useRouter();
     const [splitTab, setSplitTab] = useState<SplitTab>('FULL');
     const [equalSplitCount, setEqualSplitCount] = useState<number>(2);
     const [selectedDinerName, setSelectedDinerName] = useState<string>(currentGuestName);
@@ -203,6 +205,8 @@ export function BillCheckoutDrawer({
 
             if (res.success) {
                 setPaymentSuccess(true);
+                // Pull fresh server state now (table -> BILL_PAID) instead of waiting for a manual reload
+                router.refresh();
                 setTimeout(() => {
                     setShowReviewModal(true);
                 }, 800);

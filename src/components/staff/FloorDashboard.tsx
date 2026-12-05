@@ -37,6 +37,7 @@ import {
     IncidentResolution,
 } from '@/types/database';
 import { createClient } from '@/lib/supabase/client';
+import { useLiveRefresh } from '@/lib/use-live-refresh';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 import {
     approveOrder,
@@ -129,6 +130,9 @@ const INCIDENT_REASONS = [
     'Spilled / Damaged',
 ];
 
+const EMPTY_INCIDENTS: DishIncident[] = [];
+const EMPTY_PAYMENTS: Payment[] = [];
+
 export function FloorDashboard({
     restaurant,
     initialTables,
@@ -136,8 +140,8 @@ export function FloorDashboard({
     initialRequests,
     initialSessions,
     menuItems = [],
-    initialIncidents = [],
-    initialPayments = [],
+    initialIncidents = EMPTY_INCIDENTS,
+    initialPayments = EMPTY_PAYMENTS,
     staffName,
     staffRole,
 }: FloorDashboardProps) {
@@ -151,6 +155,38 @@ export function FloorDashboard({
 
     // Selected Table for Drawer Inspection
     const [selectedTable, setSelectedTable] = useState<RestaurantTable | null>(null);
+
+    // Live refresh: Realtime events, tab focus and a slow poll re-fetch the server props...
+    useLiveRefresh({
+        restaurantId: restaurant.id,
+        tables: ['orders', 'tables', 'table_sessions', 'service_requests', 'dish_incidents'],
+    });
+    // ...and fresh props replace local state (server is the source of truth; Realtime just makes it faster).
+    const [prevInit, setPrevInit] = useState({
+        initialTables,
+        initialOrders,
+        initialRequests,
+        initialSessions,
+        initialIncidents,
+        initialPayments,
+    });
+    if (
+        prevInit.initialTables !== initialTables ||
+        prevInit.initialOrders !== initialOrders ||
+        prevInit.initialRequests !== initialRequests ||
+        prevInit.initialSessions !== initialSessions ||
+        prevInit.initialIncidents !== initialIncidents ||
+        prevInit.initialPayments !== initialPayments
+    ) {
+        setPrevInit({ initialTables, initialOrders, initialRequests, initialSessions, initialIncidents, initialPayments });
+        setTables(initialTables);
+        setOrders(initialOrders);
+        setRequests(initialRequests);
+        setSessions(initialSessions);
+        setIncidents(initialIncidents);
+        setPayments(initialPayments);
+        setSelectedTable((prev) => (prev ? initialTables.find((t) => t.id === prev.id) ?? prev : prev));
+    }
     const [feedbackNotice, setFeedbackNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
     // Shift / Transfer Table State
@@ -346,6 +382,12 @@ export function FloorDashboard({
                     }
                 }
             )
+            .subscribe();
+
+        // Payments live in their own channel: if `payments` is not in the Realtime publication of a
+        // deployment, only this channel fails to subscribe instead of taking the whole floor map down.
+        const paymentsChannel = supabase
+            .channel(`room:tenant:${restaurant.id}:floor-payments`)
             .on(
                 'postgres_changes',
                 { event: '*', schema: 'public', table: 'payments', filter: `restaurant_id=eq.${restaurant.id}` },
@@ -365,6 +407,7 @@ export function FloorDashboard({
             disposed = true;
             retryTimers.forEach((t) => window.clearTimeout(t));
             supabase.removeChannel(channel);
+            supabase.removeChannel(paymentsChannel);
         };
     }, [restaurant.id, restaurant.slug]);
 
@@ -403,7 +446,27 @@ export function FloorDashboard({
     const handleApprove = (orderId: string) => {
         startActionTransition(async () => {
             const res = await approveOrder(restaurant.id, orderId, restaurant.slug);
-            if (!res.success && res.error) showNotice('error', res.error);
+            if (res.success) {
+                const approved = orders.find((o) => o.id === orderId);
+                setOrders((prev) =>
+                    prev.map((o) =>
+                        o.id === orderId ? { ...o, status: 'IN_KITCHEN', approved_at: new Date().toISOString() } : o
+                    )
+                );
+                if (approved) {
+                    setTables((prev) =>
+                        prev.map((t) =>
+                            t.id === approved.table_id && (t.status === 'NEW_ORDER' || t.status === 'PENDING_APPROVAL')
+                                ? { ...t, status: 'COOKING' }
+                                : t
+                        )
+                    );
+                }
+                showNotice('success', 'Order approved and sent to the kitchen.');
+                router.refresh();
+            } else if (res.error) {
+                showNotice('error', res.error);
+            }
         });
     };
 
@@ -411,21 +474,38 @@ export function FloorDashboard({
         if (!confirm('Reject this guest order?')) return;
         startActionTransition(async () => {
             const res = await rejectOrder(restaurant.id, orderId, restaurant.slug);
-            if (!res.success && res.error) showNotice('error', res.error);
+            if (res.success) {
+                setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: 'CANCELLED' } : o)));
+                router.refresh();
+            } else if (res.error) {
+                showNotice('error', res.error);
+            }
         });
     };
 
     const handleServeOrder = (orderId: string) => {
         startActionTransition(async () => {
             const res = await markOrderServed(restaurant.id, orderId, restaurant.slug);
-            if (!res.success && res.error) showNotice('error', res.error);
+            if (res.success) {
+                setOrders((prev) =>
+                    prev.map((o) => (o.id === orderId ? { ...o, status: 'SERVED', served_at: new Date().toISOString() } : o))
+                );
+                router.refresh();
+            } else if (res.error) {
+                showNotice('error', res.error);
+            }
         });
     };
 
     const handleResolveRequest = (requestId: string) => {
         startActionTransition(async () => {
             const res = await resolveServiceRequest(restaurant.id, requestId, restaurant.slug);
-            if (!res.success && res.error) showNotice('error', res.error);
+            if (res.success) {
+                setRequests((prev) => prev.filter((r) => r.id !== requestId));
+                router.refresh();
+            } else if (res.error) {
+                showNotice('error', res.error);
+            }
         });
     };
 
@@ -433,7 +513,9 @@ export function FloorDashboard({
         startActionTransition(async () => {
             const res = await confirmCashPayment(restaurant.id, tableId, sessionId, restaurant.slug);
             if (res.success) {
+                setTables((prev) => prev.map((t) => (t.id === tableId ? { ...t, status: 'BILL_PAID' } : t)));
                 showNotice('success', 'Cash payment settled. Table marked BILL PAID.');
+                router.refresh();
             } else {
                 showNotice('error', res.error || 'Failed to settle bill.');
             }
@@ -445,8 +527,12 @@ export function FloorDashboard({
         startActionTransition(async () => {
             const res = await resetTableSession(restaurant.id, tableId, sessionId, restaurant.slug);
             if (res.success) {
+                setTables((prev) =>
+                    prev.map((t) => (t.id === tableId ? { ...t, status: 'FREE', active_session_id: null } : t))
+                );
                 setSelectedTable(null);
                 setReplaceForm(null);
+                router.refresh();
             } else if (res.error) {
                 showNotice('error', res.error);
             }
@@ -1311,6 +1397,28 @@ export function FloorDashboard({
                                                         );
                                                     })}
                                                 </ul>
+                                            )}
+
+                                            {ord.status === 'PENDING_APPROVAL' && (
+                                                <div className="mt-2 flex items-center gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleReject(ord.id)}
+                                                        disabled={isActionPending}
+                                                        className="min-h-14 shrink-0 rounded-xl border border-red-700 bg-red-950/60 px-4 text-base font-bold text-red-300 transition-colors hover:bg-red-950 disabled:opacity-50"
+                                                    >
+                                                        Reject
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleApprove(ord.id)}
+                                                        disabled={isActionPending}
+                                                        className="flex min-h-14 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-3 text-lg font-bold text-white transition-colors hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-50"
+                                                    >
+                                                        <CheckCircle2 aria-hidden="true" className="size-5 shrink-0" />
+                                                        <span className="truncate">Approve & Send to Kitchen</span>
+                                                    </button>
+                                                </div>
                                             )}
 
                                             {ord.status === 'READY' && (

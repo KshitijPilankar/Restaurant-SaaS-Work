@@ -1,5 +1,33 @@
+import { revalidatePath } from 'next/cache';
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { TableStatus } from '@/types/database';
+
+/**
+ * Invalidates every surface that renders live tenant state (guest table page, floor map, KDS,
+ * owner admin) so server-rendered props are fresh after any mutation. Resolves the slug from the
+ * restaurant id, so callers only need the tenant id they already scope their queries by.
+ * Safe to call from any server action; never throws.
+ */
+export async function revalidateTenantSurfaces(restaurantId: string, slugHint?: string | null): Promise<void> {
+    try {
+        let slug = slugHint || null;
+        if (!slug) {
+            const { data } = await supabaseAdmin
+                .from('restaurants')
+                .select('slug')
+                .eq('id', restaurantId)
+                .maybeSingle();
+            slug = (data?.slug as string | undefined) || null;
+        }
+        if (!slug) return;
+        revalidatePath(`/r/${slug}`, 'layout');
+        revalidatePath(`/staff/${slug}/floor`);
+        revalidatePath(`/staff/${slug}/kds`);
+        revalidatePath(`/admin/${slug}`);
+    } catch {
+        // Revalidation is best-effort; clients also refresh via Realtime and router.refresh().
+    }
+}
 
 const LEGACY_STATUS_FALLBACK: Record<TableStatus, TableStatus> = {
     FREE: 'FREE',
@@ -55,6 +83,16 @@ export async function updateTableStatusSafe(
  *   FREE -> HELP -> FOOD_READY -> NEW_ORDER -> COOKING -> BILL -> BILL_PAID -> EATING -> OCCUPIED
  */
 export async function recomputeTableStatus(
+    restaurantId: string,
+    tableId: string
+): Promise<TableStatus> {
+    const status = await recomputeTableStatusCore(restaurantId, tableId);
+    // Every order / payment / approval / KDS transition ends here, so refresh all live surfaces.
+    await revalidateTenantSurfaces(restaurantId);
+    return status;
+}
+
+async function recomputeTableStatusCore(
     restaurantId: string,
     tableId: string
 ): Promise<TableStatus> {

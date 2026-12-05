@@ -62,11 +62,15 @@ export default async function KdsPage({ params }: KdsPageProps) {
             .eq('restaurant_id', rest.id),
         supabaseAdmin
             .from('orders')
-            .select('*, order_items(*)')
+            .select('*, order_items!order_items_order_id_fkey(*)')
             .eq('restaurant_id', rest.id)
             .in('status', ['IN_KITCHEN', 'ON_HOLD', 'READY'])
             .order('created_at', { ascending: true }),
     ]);
+
+    if (ordersRes.error) {
+        console.error('Failed to load orders:', ordersRes.error);
+    }
 
     const stations = (stationsRes.data as KitchenStation[]) || [];
     const tables = (tablesRes.data as RestaurantTable[]) || [];

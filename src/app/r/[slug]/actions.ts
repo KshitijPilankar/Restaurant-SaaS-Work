@@ -7,7 +7,7 @@ import {
     RequestType,
     ServiceRequestMetadata,
 } from '@/types/database';
-import { recomputeTableStatus, updateTableStatusSafe } from '@/lib/table-lifecycle';
+import { recomputeTableStatus, updateTableStatusSafe, revalidateTenantSurfaces } from '@/lib/table-lifecycle';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -20,6 +20,73 @@ export interface JoinSessionResult {
     guestId: string;
     guestName: string;
     guests: TableGuest[];
+}
+
+interface ResolvedSession {
+    /** The one authoritative session id: tables.active_session_id when active, else the client's. */
+    sessionId: string;
+    tableId: string;
+    /** Every session id whose cart rows belong to this table's live session (authoritative + client's stale one). */
+    cartSessionIds: string[];
+}
+
+/**
+ * Single source of truth for "which table_session does this cart belong to".
+ * Both addToSharedCart and placeSharedOrder go through here so the cart a guest fills is
+ * exactly the cart that gets ordered, even if the browser holds a stale session id
+ * (table reset / transfer / second session) or the table's active session was re-linked.
+ */
+async function resolveAuthoritativeSession(
+    restaurantId: string,
+    clientSessionId: string,
+    clientTableId?: string
+): Promise<ResolvedSession | null> {
+    const { data: clientSession } = clientSessionId
+        ? await supabaseAdmin
+              .from('table_sessions')
+              .select('id, table_id, is_active')
+              .eq('id', clientSessionId)
+              .eq('restaurant_id', restaurantId)
+              .maybeSingle()
+        : { data: null };
+
+    const tableId = (clientSession?.table_id as string | undefined) || clientTableId;
+    if (!tableId) return null;
+
+    const { data: table } = await supabaseAdmin
+        .from('tables')
+        .select('id, active_session_id')
+        .eq('id', tableId)
+        .eq('restaurant_id', restaurantId)
+        .maybeSingle();
+    if (!table) return null;
+
+    let sessionId: string | null = null;
+    if (table.active_session_id) {
+        const { data: activeSess } = await supabaseAdmin
+            .from('table_sessions')
+            .select('id')
+            .eq('id', table.active_session_id)
+            .eq('restaurant_id', restaurantId)
+            .eq('is_active', true)
+            .maybeSingle();
+        if (activeSess) sessionId = activeSess.id as string;
+    }
+    if (!sessionId && clientSession?.is_active && clientSession.table_id === table.id) {
+        sessionId = clientSession.id as string;
+    }
+    if (!sessionId) return null;
+
+    const cartSessionIds = [sessionId];
+    if (
+        clientSession &&
+        clientSession.id !== sessionId &&
+        clientSession.is_active &&
+        clientSession.table_id === table.id
+    ) {
+        cartSessionIds.push(clientSession.id as string);
+    }
+    return { sessionId, tableId: table.id as string, cartSessionIds };
 }
 
 /**
@@ -145,6 +212,7 @@ export async function joinOrCreateTableSession(
     }
 
     await updateTableStatusSafe(restaurantId, tableId, 'OCCUPIED');
+    await revalidateTenantSurfaces(restaurantId);
 
     return {
         success: true,
@@ -177,18 +245,12 @@ export async function addToSharedCart(input: {
     const variantName = input.variantName?.trim() || null;
     const notes = input.notes?.trim() || null;
 
-    // 1. Validate active table session
-    const { data: session, error: sessErr } = await supabaseAdmin
-        .from('table_sessions')
-        .select('id, is_active')
-        .eq('id', input.sessionId)
-        .eq('restaurant_id', input.restaurantId)
-        .eq('is_active', true)
-        .maybeSingle();
-
-    if (sessErr || !session) {
+    // 1. Resolve the authoritative active session for this table (same resolver as placeSharedOrder)
+    const resolved = await resolveAuthoritativeSession(input.restaurantId, input.sessionId);
+    if (!resolved) {
         return { success: false, error: 'Table session is closed or invalid.' };
     }
+    const sessionId = resolved.sessionId;
 
     // 2. Authoritative Server-side Price Resolution (prevent client price tampering)
     const { data: menuItem, error: menuErr } = await supabaseAdmin
@@ -227,7 +289,7 @@ export async function addToSharedCart(input: {
         .from('cart_items')
         .select('*')
         .eq('restaurant_id', input.restaurantId)
-        .eq('session_id', input.sessionId)
+        .eq('session_id', sessionId)
         .eq('menu_item_id', input.menuItemId)
         .eq('added_by_guest_id', input.addedByGuestId);
 
@@ -264,7 +326,7 @@ export async function addToSharedCart(input: {
         .from('cart_items')
         .insert({
             restaurant_id: input.restaurantId,
-            session_id: input.sessionId,
+            session_id: sessionId,
             menu_item_id: input.menuItemId,
             added_by_guest_id: input.addedByGuestId,
             added_by_name: input.addedByName,
@@ -293,13 +355,16 @@ export async function updateCartItemQuantity(
     cartItemId: string,
     newQuantity: number
 ): Promise<ActionResult> {
+    const resolved = await resolveAuthoritativeSession(restaurantId, sessionId);
+    const sessionIds = resolved?.cartSessionIds ?? [sessionId];
+
     if (newQuantity <= 0) {
         const { error } = await supabaseAdmin
             .from('cart_items')
             .delete()
             .eq('id', cartItemId)
             .eq('restaurant_id', restaurantId)
-            .eq('session_id', sessionId);
+            .in('session_id', sessionIds);
 
         if (error) {
             return { success: false, error: error.message };
@@ -312,7 +377,7 @@ export async function updateCartItemQuantity(
         .update({ quantity: newQuantity })
         .eq('id', cartItemId)
         .eq('restaurant_id', restaurantId)
-        .eq('session_id', sessionId);
+        .in('session_id', sessionIds);
 
     if (error) {
         return { success: false, error: error.message };
@@ -332,29 +397,26 @@ export async function placeSharedOrder(
     sessionId: string,
     placedByName: string
 ): Promise<ActionResult<{ orderId: string }>> {
-    // 0. Resolve authoritative table_id from active session (handles mid-session table transfers)
-    const { data: activeSession } = await supabaseAdmin
-        .from('table_sessions')
-        .select('id, table_id, is_active')
-        .eq('id', sessionId)
-        .eq('restaurant_id', restaurantId)
-        .eq('is_active', true)
-        .maybeSingle();
-
-    if (!activeSession) {
+    // 0. Resolve the authoritative session + table (same resolver addToSharedCart uses)
+    const resolved = await resolveAuthoritativeSession(restaurantId, sessionId, tableId);
+    if (!resolved) {
         return { success: false, error: 'Table session is closed or invalid.' };
     }
+    const authoritativeSessionId = resolved.sessionId;
+    const authoritativeTableId = resolved.tableId;
 
-    const authoritativeTableId = activeSession.table_id || tableId;
-
-    // 1. Fetch current cart items
+    // 1. Fetch current cart items (authoritative session + the browser's own session if it differs)
     const { data: cartItems, error: cartErr } = await supabaseAdmin
         .from('cart_items')
         .select('*')
         .eq('restaurant_id', restaurantId)
-        .eq('session_id', sessionId);
+        .in('session_id', resolved.cartSessionIds)
+        .order('created_at', { ascending: true });
 
-    if (cartErr || !cartItems || cartItems.length === 0) {
+    if (cartErr) {
+        return { success: false, error: `Could not read your table cart: ${cartErr.message}` };
+    }
+    if (!cartItems || cartItems.length === 0) {
         return { success: false, error: 'Your table cart is empty.' };
     }
 
@@ -380,7 +442,7 @@ export async function placeSharedOrder(
         .insert({
             restaurant_id: restaurantId,
             table_id: authoritativeTableId,
-            session_id: sessionId,
+            session_id: authoritativeSessionId,
             placed_by_name: placedByName || 'Table Guest',
             status: 'PENDING_APPROVAL',
             subtotal,
@@ -415,15 +477,17 @@ export async function placeSharedOrder(
         .insert(orderItemsToInsert);
 
     if (itemsErr) {
+        // Do not leave an empty orphan order behind; the cart stays intact so the guest can retry.
+        await supabaseAdmin.from('orders').delete().eq('id', order.id).eq('restaurant_id', restaurantId);
         return { success: false, error: `Failed to create order items: ${itemsErr.message}` };
     }
 
-    // 6. Clear table cart
+    // 6. Clear only the cart rows that were just ordered (items added mid-order stay in the cart)
     await supabaseAdmin
         .from('cart_items')
         .delete()
         .eq('restaurant_id', restaurantId)
-        .eq('session_id', sessionId);
+        .in('id', cartItems.map((ci) => ci.id));
 
     // 7. Recompute table status -> NEW_ORDER (awaiting waiter approval)
     await recomputeTableStatus(restaurantId, authoritativeTableId);

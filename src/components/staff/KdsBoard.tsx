@@ -27,6 +27,7 @@ import {
     ItemPrepStatus,
 } from '@/types/database';
 import { createClient } from '@/lib/supabase/client';
+import { useLiveRefresh } from '@/lib/use-live-refresh';
 import {
     updateOrderItemPrepStatus,
     bumpOrderReady,
@@ -64,6 +65,14 @@ export function KdsBoard({
 }: KdsBoardProps) {
     const router = useRouter();
     const [orders, setOrders] = useState<OrderWithItems[]>(initialOrders);
+
+    // Live refresh (Realtime / focus / slow poll) re-fetches server props; fresh props replace local state.
+    useLiveRefresh({ restaurantId: restaurant.id, tables: ['orders', 'order_items', 'tables'] });
+    const [prevInitialOrders, setPrevInitialOrders] = useState(initialOrders);
+    if (initialOrders !== prevInitialOrders) {
+        setPrevInitialOrders(initialOrders);
+        setOrders(initialOrders);
+    }
     const [activeStationId, setActiveStationId] = useState<string>('ALL');
     const [audioUnlocked, setAudioUnlocked] = useState(false);
     const [now, setNow] = useState<number>(Date.now());
@@ -243,7 +252,19 @@ export function KdsBoard({
         setActionError(null);
         startActionTransition(async () => {
             const res = await updateOrderItemPrepStatus(restaurant.id, itemId, nextStatus, restaurant.slug);
-            if (!res.success && res.error) setActionError(res.error);
+            if (res.success) {
+                setOrders((prev) =>
+                    prev.map((o) => ({
+                        ...o,
+                        order_items: (o.order_items || []).map((oi) =>
+                            oi.id === itemId ? { ...oi, prep_status: nextStatus } : oi
+                        ),
+                    }))
+                );
+                router.refresh();
+            } else if (res.error) {
+                setActionError(res.error);
+            }
         });
     };
 
@@ -263,6 +284,7 @@ export function KdsBoard({
                     orderNumber: order.order_number || 1,
                     secondsLeft: 5,
                 });
+                router.refresh();
             } else if (res.error) {
                 setActionError(res.error);
             }
@@ -291,6 +313,7 @@ export function KdsBoard({
                             : o
                     )
                 );
+                router.refresh();
             } else {
                 setUndoBanner(null);
                 setActionError(res.error || 'Could not undo ready state.');
@@ -308,6 +331,7 @@ export function KdsBoard({
                         o.id === orderId ? { ...o, status: 'ON_HOLD', hold_reason: 'Paced by kitchen' } : o
                     )
                 );
+                router.refresh();
             } else if (res.error) {
                 setActionError(res.error);
             }
@@ -324,6 +348,7 @@ export function KdsBoard({
                         o.id === orderId ? { ...o, status: 'IN_KITCHEN', hold_reason: null } : o
                     )
                 );
+                router.refresh();
             } else if (res.error) {
                 setActionError(res.error);
             }
