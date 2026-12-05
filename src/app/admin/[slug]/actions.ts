@@ -255,7 +255,38 @@ export async function updateRestaurantSettings(
 }
 
 /**
- * 6. Logout Owner
+ * 6. Resolve a Dish Incident (Owner Admin)
+ */
+export async function resolveDishIncident(
+    slug: string,
+    restaurantId: string,
+    incidentId: string
+): Promise<AdminActionResult> {
+    const isAuth = await verifyOwnerSession(slug, restaurantId);
+    if (!isAuth) {
+        return { success: false, error: 'Unauthorized: Owner access required.' };
+    }
+
+    const { error } = await supabaseAdmin
+        .from('dish_incidents')
+        .update({
+            status: 'RESOLVED',
+            resolved_at: new Date().toISOString(),
+        })
+        .eq('id', incidentId)
+        .eq('restaurant_id', restaurantId);
+
+    if (error) {
+        return { success: false, error: error.message };
+    }
+
+    revalidatePath(`/admin/${slug}`);
+    revalidatePath('/super-admin');
+    return { success: true };
+}
+
+/**
+ * 7. Logout Owner
  */
 export async function logoutOwner(slug: string): Promise<AdminActionResult> {
     const cookieStore = await cookies();

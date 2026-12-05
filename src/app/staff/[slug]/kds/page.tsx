@@ -64,7 +64,7 @@ export default async function KdsPage({ params }: KdsPageProps) {
             .from('orders')
             .select('*, order_items(*)')
             .eq('restaurant_id', rest.id)
-            .in('status', ['IN_KITCHEN', 'READY'])
+            .in('status', ['IN_KITCHEN', 'ON_HOLD', 'READY'])
             .order('created_at', { ascending: true }),
     ]);
 

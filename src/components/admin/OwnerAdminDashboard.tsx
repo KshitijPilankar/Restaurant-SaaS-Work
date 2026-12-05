@@ -30,6 +30,8 @@ import {
     X,
     KeyRound,
     Smartphone,
+    AlertTriangle,
+    RotateCcw,
 } from 'lucide-react';
 import {
     Restaurant,
@@ -42,6 +44,7 @@ import {
     Review,
     SpiceLevel,
     StaffRole,
+    DishIncident,
 } from '@/types/database';
 import {
     toggleMenuItemAvailability,
@@ -49,6 +52,7 @@ import {
     createMenuItem,
     deleteMenuItem,
     updateRestaurantSettings,
+    resolveDishIncident,
     logoutOwner,
     CreateMenuItemInput,
     UpdateRestaurantSettingsInput,
@@ -72,16 +76,18 @@ interface OwnerAdminDashboardProps {
     payments: Payment[];
     orders: Order[];
     reviews: Review[];
+    incidents?: DishIncident[];
     adminName: string;
     staff?: OwnerStaffPin[];
 }
 
-type TabType = 'overview' | 'menu' | 'qrs' | 'settings';
+type TabType = 'overview' | 'menu' | 'qrs' | 'incidents' | 'settings';
 
 const TABS: { id: TabType; label: string; icon: typeof LayoutDashboard }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'menu', label: 'Menu Manager', icon: UtensilsCrossed },
     { id: 'qrs', label: 'Tables & QRs', icon: QrCode },
+    { id: 'incidents', label: 'Incidents & Replacements', icon: AlertTriangle },
     { id: 'settings', label: 'Staff PINs & Settings', icon: Settings },
 ];
 
@@ -135,12 +141,14 @@ export function OwnerAdminDashboard({
     payments,
     orders,
     reviews,
+    incidents: initialIncidents = [],
     adminName,
     staff = [],
 }: OwnerAdminDashboardProps) {
     const router = useRouter();
     const [activeTab, setActiveTab] = useState<TabType>('overview');
     const [menuItems, setMenuItems] = useState<MenuItem[]>(initialMenuItems);
+    const [incidentsList, setIncidentsList] = useState<DishIncident[]>(initialIncidents);
     const [isPending, startTransition] = useTransition();
     const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
     const [showPins, setShowPins] = useState(true);
@@ -418,7 +426,29 @@ export function OwnerAdminDashboard({
     const previewColor = sanitizeBrandColor(settingsForm.primaryColor);
     const previewOn = getReadableForeground(previewColor);
 
-    const tabCounts: Partial<Record<TabType, number>> = { menu: menuItems.length, qrs: tables.length };
+    const tabCounts: Partial<Record<TabType, number>> = {
+        menu: menuItems.length,
+        qrs: tables.length,
+        incidents: incidentsList.length,
+    };
+
+    const handleResolveIncident = (incidentId: string) => {
+        startTransition(async () => {
+            const res = await resolveDishIncident(restaurant.slug, restaurant.id, incidentId);
+            if (res.success) {
+                setIncidentsList((prev) =>
+                    prev.map((i) =>
+                        i.id === incidentId
+                            ? { ...i, status: 'RESOLVED', resolved_at: new Date().toISOString() }
+                            : i
+                    )
+                );
+                showNotice('success', 'Incident marked resolved.');
+            } else {
+                showNotice('error', res.error || 'Failed to update incident.');
+            }
+        });
+    };
 
     const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
         if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
@@ -1315,6 +1345,57 @@ export function OwnerAdminDashboard({
                             </p>
                         </div>
 
+                        {/* Quick Table Test Links Strip */}
+                        {sortedTables.length > 0 && (
+                            <div className="p-4 rounded-xl bg-card border border-border space-y-3 print:hidden">
+                                <div>
+                                    <p className="text-sm font-semibold text-zinc-900">
+                                        Quick test links{' '}
+                                        <span className="font-mono tabular-nums font-medium text-zinc-600">
+                                            {sortedTables[0]?.table_code} to {sortedTables[sortedTables.length - 1]?.table_code}
+                                        </span>
+                                    </p>
+                                    <p className="text-xs text-zinc-600 mt-0.5">
+                                        Open a table&apos;s guest menu to place a test order, or copy its link.
+                                    </p>
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    {sortedTables.map((t) => {
+                                        const pathUrl = `${origin}/r/${restaurant.slug}/t/${t.table_code}`;
+                                        const quickCopied = copiedUrl === `quick-${t.id}`;
+                                        return (
+                                            <div
+                                                key={t.id}
+                                                className="inline-flex items-center rounded-lg border border-zinc-300 bg-zinc-50 overflow-hidden"
+                                            >
+                                                <a
+                                                    href={pathUrl}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className={`min-h-11 px-3.5 inline-flex items-center gap-1.5 text-sm font-semibold text-zinc-900 hover:bg-zinc-200/70 transition ${FOCUS}`}
+                                                >
+                                                    <span className="font-mono tabular-nums">{t.table_code}</span>
+                                                    <ExternalLink className="w-3.5 h-3.5 text-zinc-600" aria-hidden="true" />
+                                                </a>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleCopy(pathUrl, `quick-${t.id}`)}
+                                                    aria-label={`Copy ${t.table_code} test URL`}
+                                                    className={`min-h-11 min-w-11 inline-flex items-center justify-center border-l border-zinc-300 text-zinc-700 hover:bg-zinc-200/70 cursor-pointer ${FOCUS}`}
+                                                >
+                                                    {quickCopied ? (
+                                                        <Check className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                                                    ) : (
+                                                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                                                    )}
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        )}
+
                         {tables.length === 0 ? (
                             <div className="p-12 text-center border border-dashed border-zinc-300 rounded-xl text-zinc-600 text-sm print:hidden">
                                 No tables yet. Tables created for this restaurant will appear here with a printable QR each.
@@ -1383,11 +1464,12 @@ export function OwnerAdminDashboard({
                                                     href={tableUrl}
                                                     target="_blank"
                                                     rel="noopener noreferrer"
-                                                    className={`min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-800 transition ${FOCUS}`}
-                                                    title="Open in new tab"
-                                                    aria-label={`Open ${table.display_name} in new tab`}
+                                                    className={`min-h-11 flex-1 px-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-sm font-semibold text-white transition ${FOCUS}`}
+                                                    title="Open Test in new tab"
+                                                    aria-label={`Open Test for ${table.display_name} in new tab`}
                                                 >
                                                     <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                                                    <span>Open Test</span>
                                                 </a>
                                             </div>
                                         </div>
@@ -1399,7 +1481,204 @@ export function OwnerAdminDashboard({
                 )}
 
                 {/* -------------------------------------------------------------
-                    TAB 4: STAFF PINS & SETTINGS
+                    TAB 4: INCIDENTS & REPLACEMENTS AUDIT LOG
+                   ------------------------------------------------------------- */}
+                {activeTab === 'incidents' && (
+                    <div
+                        role="tabpanel"
+                        id="owner-panel-incidents"
+                        aria-labelledby="owner-tab-incidents"
+                        className="space-y-6"
+                    >
+                        <div>
+                            <h2 className="text-xl font-bold text-zinc-900 tracking-tight">
+                                Incidents &amp; Dish Replacements
+                            </h2>
+                            <p className="text-sm text-zinc-600 mt-0.5">
+                                Permanent audit trail of voided items, kitchen remakes, hygiene alerts, and wastage cost.
+                            </p>
+                        </div>
+
+                        <dl className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-border bg-card overflow-hidden divide-border divide-y lg:divide-y-0 lg:divide-x [&>*:nth-child(odd)]:max-lg:border-r [&>*:nth-child(odd)]:max-lg:border-border">
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Total incidents</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900">
+                                    {incidentsList.length}
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">Logged dish issues &amp; voids</p>
+                            </div>
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Remakes &amp; replacements</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900">
+                                    {incidentsList.filter((i) => i.resolution !== 'VOID_ONLY').length}
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">Priority tickets dispatched to KDS</p>
+                            </div>
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Total wastage cost</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-red-700">
+                                    ₹
+                                    {incidentsList
+                                        .reduce((sum, i) => sum + Number(i.wastage_cost || 0), 0)
+                                        .toLocaleString('en-IN')}
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">Faulty item value excluded from bills</p>
+                            </div>
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Open / in progress</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900">
+                                    {incidentsList.filter((i) => i.status !== 'RESOLVED').length}
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">Awaiting kitchen or floor completion</p>
+                            </div>
+                        </dl>
+
+                        {incidentsList.length === 0 ? (
+                            <div className="p-12 text-center border border-dashed border-zinc-300 rounded-xl text-zinc-600 text-sm bg-card space-y-2">
+                                <CheckCircle2 className="w-7 h-7 mx-auto text-emerald-700" aria-hidden="true" />
+                                <p className="font-semibold text-zinc-900">No incidents logged</p>
+                                <p>Any dish remade, replaced or voided on the floor appears here automatically.</p>
+                            </div>
+                        ) : (
+                            <>
+                            <ul className="md:hidden space-y-3">
+                                {incidentsList.map((inc) => (
+                                    <li key={inc.id} className="p-4 rounded-xl bg-card border border-border space-y-3">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="inline-flex items-center gap-2">
+                                                <span className="px-2 py-0.5 rounded bg-zinc-900 text-white font-mono text-sm font-bold tabular-nums">
+                                                    {inc.table_code}
+                                                </span>
+                                                <span className="text-xs font-mono tabular-nums text-zinc-600">
+                                                    {new Date(inc.created_at).toLocaleString('en-IN', {
+                                                        day: '2-digit',
+                                                        month: 'short',
+                                                        hour: '2-digit',
+                                                        minute: '2-digit',
+                                                    })}
+                                                </span>
+                                            </span>
+                                            <span className="font-mono tabular-nums font-semibold text-red-700">
+                                                ₹{Number(inc.wastage_cost || 0).toLocaleString('en-IN')}
+                                            </span>
+                                        </div>
+                                        <div>
+                                            <p className="font-semibold text-zinc-900">
+                                                <span className="font-mono tabular-nums">{inc.quantity_affected}×</span> {inc.original_dish}
+                                            </p>
+                                            <p className="text-sm text-zinc-600 mt-0.5">
+                                                {inc.resolution === 'VOID_ONLY'
+                                                    ? 'Voided from bill'
+                                                    : `${inc.resolution === 'REMAKE' ? 'Remake' : 'Replaced with'}: ${inc.replacement_dish || inc.original_dish}`}
+                                            </p>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200">
+                                                {inc.reason}
+                                            </span>
+                                            <span className="text-xs text-zinc-600">{inc.reported_by_staff || inc.reported_by}</span>
+                                        </div>
+                                        {inc.notes && <p className="text-sm text-zinc-700">{inc.notes}</p>}
+                                        {inc.status === 'RESOLVED' ? (
+                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                                <Check className="w-3 h-3" aria-hidden="true" /> Resolved
+                                            </span>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                disabled={isPending}
+                                                onClick={() => handleResolveIncident(inc.id)}
+                                                className={`min-h-11 w-full px-4 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-sm font-bold border border-amber-300 cursor-pointer disabled:opacity-60 ${FOCUS}`}
+                                            >
+                                                Mark resolved
+                                            </button>
+                                        )}
+                                    </li>
+                                ))}
+                            </ul>
+                            <div className="hidden md:block rounded-xl bg-card border border-border overflow-x-auto">
+                                <table className="w-full text-left text-sm">
+                                    <thead>
+                                        <tr className="border-b border-border text-zinc-600 text-xs bg-zinc-50">
+                                            <th scope="col" className="py-3 px-4 font-semibold">Time &amp; Table</th>
+                                            <th scope="col" className="py-3 px-4 font-semibold">Dish Change</th>
+                                            <th scope="col" className="py-3 px-4 font-semibold">Reason &amp; Notes</th>
+                                            <th scope="col" className="py-3 px-4 font-semibold">Staff</th>
+                                            <th scope="col" className="py-3 px-4 font-semibold text-right">Wastage</th>
+                                            <th scope="col" className="py-3 px-4 font-semibold">Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-border">
+                                        {incidentsList.map((inc) => (
+                                            <tr key={inc.id} className="hover:bg-zinc-50/70">
+                                                <td className="py-3.5 px-4 whitespace-nowrap">
+                                                    <span className="inline-block px-2 py-0.5 rounded bg-zinc-900 text-white font-mono tabular-nums text-xs font-bold mr-2">
+                                                        {inc.table_code}
+                                                    </span>
+                                                    <span className="text-xs font-mono text-zinc-600">
+                                                        {new Date(inc.created_at).toLocaleString('en-IN', {
+                                                            day: '2-digit',
+                                                            month: 'short',
+                                                            hour: '2-digit',
+                                                            minute: '2-digit',
+                                                        })}
+                                                    </span>
+                                                </td>
+                                                <td className="py-3.5 px-4">
+                                                    <div className="font-semibold text-zinc-900">
+                                                        {inc.quantity_affected}× {inc.original_dish}
+                                                    </div>
+                                                    <div className="text-xs text-zinc-600 flex items-center gap-1 mt-0.5">
+                                                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                                        <span>
+                                                            {inc.resolution === 'VOID_ONLY'
+                                                                ? 'Voided from bill'
+                                                                : `${inc.resolution === 'REMAKE' ? 'Remake' : 'Replaced with'}: ${inc.replacement_dish || inc.original_dish}`}
+                                                        </span>
+                                                    </div>
+                                                </td>
+                                                <td className="py-3.5 px-4">
+                                                    <span className="inline-block px-2 py-0.5 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200">
+                                                        {inc.reason}
+                                                    </span>
+                                                    {inc.notes && (
+                                                        <p className="text-xs text-zinc-600 mt-1">{inc.notes}</p>
+                                                    )}
+                                                </td>
+                                                <td className="py-3.5 px-4 text-zinc-800 whitespace-nowrap">
+                                                    {inc.reported_by_staff || inc.reported_by}
+                                                </td>
+                                                <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-red-700 whitespace-nowrap">
+                                                    ₹{Number(inc.wastage_cost || 0).toLocaleString('en-IN')}
+                                                </td>
+                                                <td className="py-3.5 px-4 whitespace-nowrap">
+                                                    {inc.status === 'RESOLVED' ? (
+                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                                            <Check className="w-3 h-3" aria-hidden="true" /> Resolved
+                                                        </span>
+                                                    ) : (
+                                                        <button
+                                                            type="button"
+                                                            disabled={isPending}
+                                                            onClick={() => handleResolveIncident(inc.id)}
+                                                            className={`min-h-11 px-4 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-sm font-bold border border-amber-300 cursor-pointer disabled:opacity-60 ${FOCUS}`}
+                                                        >
+                                                            Mark resolved
+                                                        </button>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                            </>
+                        )}
+                    </div>
+                )}
+
+                {/* -------------------------------------------------------------
+                    TAB 5: STAFF PINS & SETTINGS
                    ------------------------------------------------------------- */}
                 {activeTab === 'settings' && (
                     <div

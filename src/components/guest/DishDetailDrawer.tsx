@@ -2,7 +2,7 @@
 
 import React, { useState, useTransition } from 'react';
 import { X, Plus, Minus, Flame, AlertCircle, Check, Clock, Star } from 'lucide-react';
-import { MenuItem, DishVariant } from '@/types/database';
+import { MenuItem, DishVariant, CartItem } from '@/types/database';
 import { addToSharedCart } from '@/app/r/[slug]/actions';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 
@@ -14,7 +14,7 @@ interface DishDetailDrawerProps {
     guestName: string;
     isOpen: boolean;
     onClose: () => void;
-    onItemAdded?: () => void;
+    onItemAdded?: (cartItem?: CartItem) => void;
 }
 
 export function DishDetailDrawer({
@@ -71,7 +71,7 @@ export function DishDetailDrawer({
             });
 
             if (res.success) {
-                onItemAdded?.();
+                onItemAdded?.(res.data?.cartItem);
                 onClose();
             } else {
                 setError(res.error || 'Failed to add item to table cart.');

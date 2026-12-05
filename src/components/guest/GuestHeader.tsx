@@ -2,9 +2,13 @@
 
 import React, { useState } from 'react';
 import { Wifi, Bell, Users, Copy, Check, X } from 'lucide-react';
-import { Restaurant, RestaurantTable, TableGuest } from '@/types/database';
+import { Restaurant, RestaurantTable, TableGuest, Order, OrderItem } from '@/types/database';
 import { ServiceRequestModal } from '@/components/guest/ServiceRequestModal';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
+
+interface OrderWithItems extends Order {
+    order_items?: OrderItem[];
+}
 
 interface GuestHeaderProps {
     restaurant: Restaurant;
@@ -12,6 +16,7 @@ interface GuestHeaderProps {
     sessionId: string | null;
     guests: TableGuest[];
     currentGuestName: string | null;
+    orders?: OrderWithItems[];
 }
 
 export function GuestHeader({
@@ -20,6 +25,7 @@ export function GuestHeader({
     sessionId,
     guests,
     currentGuestName,
+    orders = [],
 }: GuestHeaderProps) {
     const [showWifi, setShowWifi] = useState(false);
     const [showGuests, setShowGuests] = useState(false);
@@ -108,6 +114,8 @@ export function GuestHeader({
                 restaurantId={restaurant.id}
                 table={table}
                 sessionId={sessionId}
+                orders={orders}
+                currentGuestName={currentGuestName}
                 isOpen={showService}
                 onClose={() => setShowService(false)}
             />

@@ -1,7 +1,7 @@
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { isSuperAdminAuthenticated } from '@/app/super-admin/actions';
 import { SuperAdminLogin } from '@/components/super-admin/SuperAdminLogin';
-import { SuperAdminDashboard, TenantStaffPin } from '@/components/super-admin/SuperAdminDashboard';
+import { SuperAdminDashboard, TenantStaffPin, GlobalDishIncident } from '@/components/super-admin/SuperAdminDashboard';
 import { Restaurant, StaffUser } from '@/types/database';
 import { friendlyDbError } from '@/lib/db-errors';
 
@@ -14,6 +14,7 @@ export default async function SuperAdminPage() {
 
     let restaurants: Restaurant[] = [];
     const staffPins: Record<string, TenantStaffPin[]> = {};
+    let globalIncidents: GlobalDishIncident[] = [];
     let loadError: string | null = null;
 
     try {
@@ -54,6 +55,19 @@ export default async function SuperAdminPage() {
                     });
                 }
             }
+
+            try {
+                const { data: incData } = await supabaseAdmin
+                    .from('dish_incidents')
+                    .select('*, restaurants(name, slug)')
+                    .order('created_at', { ascending: false })
+                    .limit(100);
+                if (incData) {
+                    globalIncidents = incData as GlobalDishIncident[];
+                }
+            } catch {
+                globalIncidents = [];
+            }
         }
     } catch (err) {
         console.error('Super-admin data load failed:', err);
@@ -64,6 +78,7 @@ export default async function SuperAdminPage() {
         <SuperAdminDashboard
             initialRestaurants={restaurants}
             staffPins={staffPins}
+            globalIncidents={globalIncidents}
             loadError={loadError}
         />
     );

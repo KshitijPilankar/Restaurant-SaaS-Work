@@ -40,9 +40,17 @@ export function LiveOrderTracker({
 
     const latestOrder = sortedOrders[0];
 
-    // Compute bill totals for non-cancelled orders
+    // Compute bill totals for non-cancelled orders, excluding voided/replaced items
     const validOrders = orders.filter((o) => o.status !== 'CANCELLED');
-    const grandSubtotal = validOrders.reduce((sum, ord) => sum + Number(ord.subtotal), 0);
+    const getBillableOrderSubtotal = (ord: OrderWithItems) => {
+        if (ord.order_items && ord.order_items.length > 0) {
+            return ord.order_items
+                .filter((oi) => !oi.is_voided && oi.prep_status !== 'VOIDED' && oi.prep_status !== 'REPLACED')
+                .reduce((sum, oi) => sum + Number(oi.unit_price) * oi.quantity, 0);
+        }
+        return Number(ord.subtotal);
+    };
+    const grandSubtotal = validOrders.reduce((sum, ord) => sum + getBillableOrderSubtotal(ord), 0);
     const taxRate = Number(restaurant.tax_percentage) || 5.0;
     const grandTax = Math.round((grandSubtotal * taxRate) / 100);
     const grandTotal = grandSubtotal + grandTax;
@@ -52,11 +60,14 @@ export function LiveOrderTracker({
             case 'PENDING_APPROVAL':
                 return 0;
             case 'IN_KITCHEN':
+            case 'ON_HOLD':
                 return 1;
             case 'READY':
                 return 2;
             case 'SERVED':
                 return 3;
+            case 'CANCELLED':
+                return -1;
             default:
                 return 0;
         }
@@ -143,7 +154,7 @@ export function LiveOrderTracker({
                                                 </h3>
                                                 {isCurrent && (
                                                     <span className="rounded-full bg-brand px-2.5 py-0.5 text-xs font-bold text-brand-foreground">
-                                                        In Progress
+                                                        {latestOrder.status === 'ON_HOLD' ? 'Paused by Kitchen' : 'In Progress'}
                                                     </span>
                                                 )}
                                             </div>
@@ -182,29 +193,55 @@ export function LiveOrderTracker({
                                     key={order.id}
                                     className="space-y-2 rounded-2xl border border-border bg-card p-3.5 text-sm"
                                 >
-                                    <div className="flex items-center justify-between font-semibold text-foreground">
-                                        <span className="font-mono tabular-nums">Order #{order.order_number || 1}</span>
-                                        <span className="font-mono tabular-nums">₹{order.subtotal}</span>
+                                    <div className="flex items-center justify-between gap-2 font-semibold text-foreground">
+                                        <span className="flex items-center gap-2">
+                                            <span className="font-mono tabular-nums">Order #{order.order_number || 1}</span>
+                                            {order.is_replacement && (
+                                                <span className="rounded-md bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-bold text-rose-700">
+                                                    Replacement
+                                                </span>
+                                            )}
+                                            {order.status === 'CANCELLED' && (
+                                                <span className="rounded-md bg-zinc-200 px-1.5 py-0.5 text-[11px] font-bold text-zinc-700">
+                                                    Cancelled
+                                                </span>
+                                            )}
+                                        </span>
+                                        <span className="font-mono tabular-nums">
+                                            ₹{order.status === 'CANCELLED' ? 0 : getBillableOrderSubtotal(order)}
+                                        </span>
                                     </div>
 
                                     {order.order_items && order.order_items.length > 0 && (
                                         <ul className="divide-y divide-border/60">
-                                            {order.order_items.map((oi) => (
-                                                <li key={oi.id} className="flex items-center justify-between gap-3 py-2">
-                                                    <div className="min-w-0">
-                                                        <span className="font-semibold text-foreground">
-                                                            <span className="font-mono tabular-nums">{oi.quantity}×</span> {oi.item_name}
+                                            {order.order_items.map((oi) => {
+                                                const voided =
+                                                    Boolean(oi.is_voided) ||
+                                                    oi.prep_status === 'VOIDED' ||
+                                                    oi.prep_status === 'REPLACED';
+                                                return (
+                                                    <li key={oi.id} className="flex items-center justify-between gap-3 py-2">
+                                                        <div className="min-w-0">
+                                                            <span className={`font-semibold ${voided ? 'text-muted-foreground line-through' : 'text-foreground'}`}>
+                                                                <span className="font-mono tabular-nums">{oi.quantity}×</span> {oi.item_name}
+                                                            </span>
+                                                            {oi.variant_name && (
+                                                                <span className="ml-1 text-xs text-muted-foreground">({oi.variant_name})</span>
+                                                            )}
+                                                            {voided ? (
+                                                                <p className="text-xs font-medium text-rose-700">
+                                                                    Replaced / Voided {oi.void_reason ? `· ${oi.void_reason}` : ''}
+                                                                </p>
+                                                            ) : (
+                                                                <p className="text-xs text-muted-foreground italic">For {oi.ordered_by_name}</p>
+                                                            )}
+                                                        </div>
+                                                        <span className={`shrink-0 font-mono font-medium tabular-nums ${voided ? 'text-muted-foreground line-through' : 'text-foreground'}`}>
+                                                            ₹{voided ? 0 : Number(oi.unit_price) * oi.quantity}
                                                         </span>
-                                                        {oi.variant_name && (
-                                                            <span className="ml-1 text-xs text-muted-foreground">({oi.variant_name})</span>
-                                                        )}
-                                                        <p className="text-xs text-muted-foreground italic">For {oi.ordered_by_name}</p>
-                                                    </div>
-                                                    <span className="shrink-0 font-mono font-medium text-foreground tabular-nums">
-                                                        ₹{Number(oi.unit_price) * oi.quantity}
-                                                    </span>
-                                                </li>
-                                            ))}
+                                                    </li>
+                                                );
+                                            })}
                                         </ul>
                                     )}
                                 </li>

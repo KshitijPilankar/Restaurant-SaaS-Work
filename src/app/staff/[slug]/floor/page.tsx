@@ -8,6 +8,9 @@ import {
     OrderItem,
     ServiceRequest,
     TableSession,
+    MenuItem,
+    DishIncident,
+    Payment,
 } from '@/types/database';
 import { getStaffSession } from '@/app/staff/[slug]/actions';
 import { StaffPinGate } from '@/components/staff/StaffPinGate';
@@ -51,7 +54,7 @@ export default async function FloorPage({ params }: FloorPageProps) {
     }
 
     // 3. Fetch Operational Data in Parallel
-    const [tablesRes, ordersRes, requestsRes, sessionsRes] = await Promise.all([
+    const [tablesRes, ordersRes, requestsRes, sessionsRes, menuRes, paymentsRes] = await Promise.all([
         supabaseAdmin
             .from('tables')
             .select('*')
@@ -61,8 +64,9 @@ export default async function FloorPage({ params }: FloorPageProps) {
             .from('orders')
             .select('*, order_items(*)')
             .eq('restaurant_id', rest.id)
-            .in('status', ['PENDING_APPROVAL', 'IN_KITCHEN', 'READY'])
-            .order('created_at', { ascending: false }),
+            .in('status', ['PENDING_APPROVAL', 'IN_KITCHEN', 'ON_HOLD', 'READY', 'SERVED'])
+            .order('created_at', { ascending: false })
+            .limit(150),
         supabaseAdmin
             .from('service_requests')
             .select('*')
@@ -74,12 +78,46 @@ export default async function FloorPage({ params }: FloorPageProps) {
             .select('*')
             .eq('restaurant_id', rest.id)
             .eq('is_active', true),
+        supabaseAdmin
+            .from('menu_items')
+            .select('*')
+            .eq('restaurant_id', rest.id)
+            .eq('is_available', true)
+            .order('name', { ascending: true }),
+        supabaseAdmin
+            .from('payments')
+            .select('*')
+            .eq('restaurant_id', rest.id)
+            .order('created_at', { ascending: false })
+            .limit(50),
     ]);
 
+    let initialIncidents: DishIncident[] = [];
+    try {
+        const { data: incData } = await supabaseAdmin
+            .from('dish_incidents')
+            .select('*')
+            .eq('restaurant_id', rest.id)
+            .order('created_at', { ascending: false })
+            .limit(50);
+        if (incData) initialIncidents = incData as DishIncident[];
+    } catch {
+        initialIncidents = [];
+    }
+
     const initialTables = (tablesRes.data as RestaurantTable[]) || [];
-    const initialOrders = (ordersRes.data as OrderWithItems[]) || [];
-    const initialRequests = (requestsRes.data as ServiceRequest[]) || [];
     const initialSessions = (sessionsRes.data as TableSession[]) || [];
+    const activeSessionIds = new Set(initialSessions.map((s) => s.id));
+
+    // Keep all non-served orders + SERVED orders belonging to active table sessions
+    const initialOrders = ((ordersRes.data as OrderWithItems[]) || []).filter(
+        (o) => o.status !== 'SERVED' || activeSessionIds.has(o.session_id)
+    );
+    const initialRequests = (requestsRes.data as ServiceRequest[]) || [];
+    const menuItems = (menuRes.data as MenuItem[]) || [];
+    const initialPayments = ((paymentsRes.data as Payment[]) || []).filter((p) =>
+        activeSessionIds.has(p.session_id)
+    );
 
     return (
         <FloorDashboard
@@ -88,6 +126,9 @@ export default async function FloorPage({ params }: FloorPageProps) {
             initialOrders={initialOrders}
             initialRequests={initialRequests}
             initialSessions={initialSessions}
+            menuItems={menuItems}
+            initialIncidents={initialIncidents}
+            initialPayments={initialPayments}
             staffName={staffSession.name}
             staffRole={staffSession.role}
         />

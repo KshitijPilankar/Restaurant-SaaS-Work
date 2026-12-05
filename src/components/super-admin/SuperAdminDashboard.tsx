@@ -27,8 +27,9 @@ import {
     AlertTriangle,
     RefreshCw,
     DatabaseZap,
+    RotateCcw,
 } from 'lucide-react';
-import { Restaurant, StaffRole, TenantStatus } from '@/types/database';
+import { Restaurant, StaffRole, TenantStatus, DishIncident } from '@/types/database';
 import { CUISINE_PRESETS, CuisinePreset } from '@/lib/presets/cuisines';
 import { getReadableForeground, sanitizeBrandColor } from '@/lib/brand';
 import {
@@ -46,9 +47,14 @@ export interface TenantStaffPin {
     active: boolean;
 }
 
+export interface GlobalDishIncident extends DishIncident {
+    restaurants?: { name: string; slug: string } | null;
+}
+
 interface SuperAdminDashboardProps {
     initialRestaurants: Restaurant[];
     staffPins?: Record<string, TenantStaffPin[]>;
+    globalIncidents?: GlobalDishIncident[];
     loadError?: string | null;
 }
 
@@ -96,6 +102,7 @@ function slugify(value: string): string {
 export function SuperAdminDashboard({
     initialRestaurants,
     staffPins = {},
+    globalIncidents = [],
     loadError = null,
 }: SuperAdminDashboardProps) {
     const router = useRouter();
@@ -276,11 +283,21 @@ export function SuperAdminDashboard({
     const previewName = name.trim() || 'Your Restaurant';
     const previewSlug = slug || slugify(name) || 'your-restaurant';
 
+    const totalWastage = useMemo(() => {
+        return globalIncidents.reduce((sum, inc) => sum + Number(inc.wastage_cost || 0), 0);
+    }, [globalIncidents]);
+
     const kpis: { label: string; value: number; dot: string; hint: string }[] = [
         { label: 'Total Tenants', value: metrics.total, dot: 'bg-zinc-300', hint: 'All restaurants provisioned' },
         { label: 'Live Demos', value: metrics.demo, dot: 'bg-amber-400', hint: 'Seven-day pitch tenants' },
         { label: 'Active / Trials', value: metrics.active, dot: 'bg-emerald-400', hint: 'Paying or on trial' },
         { label: 'Paused', value: metrics.paused, dot: 'bg-zinc-500', hint: 'Guest and staff access off' },
+        {
+            label: 'Dish Incidents',
+            value: globalIncidents.length,
+            dot: 'bg-rose-400',
+            hint: `₹${totalWastage.toLocaleString('en-IN')} wastage across tenants`,
+        },
     ];
 
     return (
@@ -344,7 +361,7 @@ export function SuperAdminDashboard({
 
                 {/* KPI Strip */}
                 <section aria-label="Tenant metrics">
-                    <dl className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-zinc-800 bg-zinc-900 overflow-hidden divide-zinc-800 divide-y lg:divide-y-0 lg:divide-x [&>*:nth-child(odd)]:max-lg:border-r [&>*:nth-child(odd)]:max-lg:border-zinc-800">
+                    <dl className="grid grid-cols-2 lg:grid-cols-5 rounded-xl border border-zinc-800 bg-zinc-900 overflow-hidden divide-zinc-800 divide-y lg:divide-y-0 lg:divide-x [&>*:nth-child(odd)]:max-lg:border-r [&>*:nth-child(odd)]:max-lg:border-zinc-800 [&>*:last-child]:max-lg:col-span-2 [&>*:last-child]:max-lg:border-r-0">
                         {kpis.map((kpi) => (
                             <div key={kpi.label} className="px-4 py-4 lg:px-5">
                                 <dt className="flex items-center gap-2 text-xs font-medium text-zinc-300">
@@ -960,6 +977,134 @@ export function SuperAdminDashboard({
                                 );
                             })}
                         </ul>
+                    )}
+                </section>
+
+                {/* Global Dish Incidents & Replacements Audit Feed */}
+                <section aria-labelledby="global-incidents-heading" className="space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+                        <div>
+                            <h2 id="global-incidents-heading" className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
+                                <RotateCcw className="w-5 h-5 text-rose-400" aria-hidden="true" />
+                                <span>Global Dish Incidents &amp; Replacements</span>
+                                <span className="text-sm font-mono tabular-nums font-medium px-2 py-0.5 rounded-md bg-zinc-800 text-zinc-200">
+                                    {globalIncidents.length}
+                                </span>
+                            </h2>
+                            <p className="text-sm text-zinc-400 mt-1">
+                                Cross-tenant audit stream of kitchen remakes, dish replacements, and wastage cost.
+                            </p>
+                        </div>
+                        <div className="text-sm font-mono tabular-nums text-rose-300 font-semibold">
+                            Total Wastage: ₹{totalWastage.toLocaleString('en-IN')}
+                        </div>
+                    </div>
+
+                    {globalIncidents.length === 0 ? (
+                        <div className="bg-zinc-900 border border-dashed border-zinc-700 rounded-xl p-10 text-center space-y-2">
+                            <ShieldCheck className="w-7 h-7 mx-auto text-emerald-400" aria-hidden="true" />
+                            <p className="text-sm font-semibold text-white">No incidents across tenants</p>
+                            <p className="text-sm text-zinc-300">Remakes, replacements and voids from any restaurant show up here.</p>
+                        </div>
+                    ) : (
+                        <>
+                        <ul className="md:hidden space-y-3">
+                            {globalIncidents.slice(0, 30).map((inc) => (
+                                <li key={inc.id} className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2.5">
+                                    <div className="flex items-start justify-between gap-2">
+                                        <div className="min-w-0">
+                                            <p className="font-semibold text-white truncate">{inc.restaurants?.name || 'Tenant'}</p>
+                                            <p className="text-xs text-zinc-400 font-mono">
+                                                /{inc.restaurants?.slug || '—'} · {inc.table_code}
+                                            </p>
+                                        </div>
+                                        <span className="font-mono tabular-nums font-semibold text-rose-300 shrink-0">
+                                            ₹{Number(inc.wastage_cost || 0).toLocaleString('en-IN')}
+                                        </span>
+                                    </div>
+                                    <p className="text-zinc-100">
+                                        <span className="font-mono tabular-nums">{inc.quantity_affected}×</span> {inc.original_dish}
+                                        <span className="text-zinc-400">
+                                            {' '}→ {inc.resolution === 'VOID_ONLY' ? 'Voided' : inc.replacement_dish || inc.original_dish}
+                                        </span>
+                                    </p>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="px-2 py-0.5 rounded text-xs font-semibold bg-rose-950/70 text-rose-200 border border-rose-800/70">
+                                            {inc.reason}
+                                        </span>
+                                        <span
+                                            className={`px-2 py-0.5 rounded text-xs font-semibold ${
+                                                inc.status === 'RESOLVED'
+                                                    ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/70'
+                                                    : 'bg-amber-950/60 text-amber-300 border border-amber-800/70'
+                                            }`}
+                                        >
+                                            {inc.status === 'RESOLVED' ? 'Resolved' : 'Open'}
+                                        </span>
+                                    </div>
+                                </li>
+                            ))}
+                        </ul>
+                        <div className="hidden md:block bg-zinc-900 border border-zinc-800 rounded-xl overflow-x-auto">
+                            <table className="w-full text-left text-sm">
+                                <thead>
+                                    <tr className="border-b border-zinc-800 text-zinc-400 text-xs bg-zinc-950/60">
+                                        <th scope="col" className="py-3 px-4 font-semibold">Restaurant &amp; Table</th>
+                                        <th scope="col" className="py-3 px-4 font-semibold">Original → Replacement</th>
+                                        <th scope="col" className="py-3 px-4 font-semibold">Reason</th>
+                                        <th scope="col" className="py-3 px-4 font-semibold">Staff</th>
+                                        <th scope="col" className="py-3 px-4 font-semibold text-right">Wastage</th>
+                                        <th scope="col" className="py-3 px-4 font-semibold">Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-zinc-800">
+                                    {globalIncidents.slice(0, 30).map((inc) => (
+                                        <tr key={inc.id} className="hover:bg-zinc-800/40">
+                                            <td className="py-3 px-4 whitespace-nowrap">
+                                                <div className="font-semibold text-white">
+                                                    {inc.restaurants?.name || 'Tenant'}
+                                                </div>
+                                                <div className="text-xs text-zinc-400 font-mono tabular-nums">
+                                                    /{inc.restaurants?.slug || '—'} · {inc.table_code}
+                                                </div>
+                                            </td>
+                                            <td className="py-3 px-4">
+                                                <div className="text-zinc-100 font-medium">
+                                                    {inc.quantity_affected}× {inc.original_dish}
+                                                </div>
+                                                <div className="text-xs text-zinc-400">
+                                                    → {inc.resolution === 'VOID_ONLY' ? 'Voided' : inc.replacement_dish || inc.original_dish}
+                                                </div>
+                                            </td>
+                                            <td className="py-3 px-4">
+                                                <span className="inline-block px-2 py-0.5 rounded text-xs font-semibold bg-rose-950/70 text-rose-200 border border-rose-800/70">
+                                                    {inc.reason}
+                                                </span>
+                                                {inc.notes && <p className="text-xs text-zinc-400 mt-1">{inc.notes}</p>}
+                                            </td>
+                                            <td className="py-3 px-4 text-zinc-300 whitespace-nowrap">
+                                                {inc.reported_by_staff || inc.reported_by}
+                                            </td>
+                                            <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-rose-300 whitespace-nowrap">
+                                                ₹{Number(inc.wastage_cost || 0).toLocaleString('en-IN')}
+                                            </td>
+                                            <td className="py-3 px-4 whitespace-nowrap">
+                                                <span
+                                                    className={`px-2 py-0.5 rounded text-xs font-semibold ${
+                                                        inc.status === 'RESOLVED'
+                                                            ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/70'
+                                                            : 'bg-amber-950/60 text-amber-300 border border-amber-800/70'
+                                                    }`}
+                                                >
+                                                    {inc.status === 'RESOLVED' ? 'Resolved' : 'Open'}
+                                                </span>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                        </>
                     )}
                 </section>
             </main>

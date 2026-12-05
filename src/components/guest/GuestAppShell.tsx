@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo } from 'react';
+import { useRouter } from 'next/navigation';
 import { ArrowRight } from 'lucide-react';
 import {
     Restaurant,
@@ -46,6 +47,7 @@ export function GuestAppShell({
     initialOrders,
 }: GuestAppShellProps) {
     // Session & Diners State
+    const router = useRouter();
     const [session, setSession] = useState<TableSession | null>(initialSession);
     const [currentGuestId, setCurrentGuestId] = useState<string | null>(null);
     const [currentGuestName, setCurrentGuestName] = useState<string | null>(null);
@@ -64,13 +66,26 @@ export function GuestAppShell({
 
     const storageKey = `dineos_guest_${table.id}`;
 
-    // Read stored guest identity on mount
+    // Read stored guest identity on mount, verifying it matches an active server session
     useEffect(() => {
+        if (!initialSession) {
+            try {
+                localStorage.removeItem(storageKey);
+            } catch {
+                // Ignore
+            }
+            setIsJoinModalOpen(true);
+            return;
+        }
         try {
             const raw = localStorage.getItem(storageKey);
             if (raw) {
                 const parsed = JSON.parse(raw);
-                if (parsed.guestId && parsed.guestName) {
+                if (
+                    parsed.guestId &&
+                    parsed.guestName &&
+                    (!parsed.sessionId || parsed.sessionId === initialSession.id)
+                ) {
                     setCurrentGuestId(parsed.guestId);
                     setCurrentGuestName(parsed.guestName);
                     return;
@@ -79,9 +94,8 @@ export function GuestAppShell({
         } catch {
             // Ignore parse errors
         }
-        // If not found in localStorage, open TableJoinModal
         setIsJoinModalOpen(true);
-    }, [storageKey]);
+    }, [storageKey, initialSession]);
 
     // Handle joining table session
     const handleJoined = (guestId: string, guestName: string, sessionId: string) => {
@@ -228,16 +242,73 @@ export function GuestAppShell({
             .on(
                 'postgres_changes',
                 {
+                    event: 'UPDATE',
+                    schema: 'public',
+                    table: 'order_items',
+                    filter: `restaurant_id=eq.${restaurant.id}`,
+                },
+                (payload) => {
+                    const updatedItem = payload.new as OrderItem;
+                    setOrders((prev) =>
+                        prev.map((ord) => {
+                            if (ord.id !== updatedItem.order_id) return ord;
+                            return {
+                                ...ord,
+                                order_items: (ord.order_items || []).map((oi) =>
+                                    oi.id === updatedItem.id ? updatedItem : oi
+                                ),
+                            };
+                        })
+                    );
+                }
+            )
+            .on(
+                'postgres_changes',
+                {
                     event: '*',
                     schema: 'public',
                     table: 'table_sessions',
                     filter: `restaurant_id=eq.${restaurant.id}`,
                 },
-                (payload) => {
+                async (payload) => {
                     if (payload.eventType === 'UPDATE') {
                         const updated = payload.new as TableSession;
                         if (updated.id === activeSessionId) {
                             setSession(updated);
+
+                            // If table was transferred to another table, redirect guest seamlessly
+                            if (updated.is_active && updated.table_id && updated.table_id !== table.id) {
+                                const { data: destTable } = await supabase
+                                    .from('tables')
+                                    .select('table_code')
+                                    .eq('id', updated.table_id)
+                                    .eq('restaurant_id', restaurant.id)
+                                    .maybeSingle();
+                                if (destTable?.table_code && !disposed) {
+                                    try {
+                                        const cur = localStorage.getItem(storageKey);
+                                        if (cur) {
+                                            localStorage.setItem(`dineos_guest_${updated.table_id}`, cur);
+                                            localStorage.removeItem(storageKey);
+                                        }
+                                    } catch {
+                                        // Ignore
+                                    }
+                                    router.replace(`/r/${restaurant.slug}/t/${destTable.table_code}`);
+                                }
+                            } else if (!updated.is_active && !disposed) {
+                                // Session closed by waiter -> clear local identity
+                                try {
+                                    localStorage.removeItem(storageKey);
+                                } catch {
+                                    // Ignore
+                                }
+                                setCurrentGuestId(null);
+                                setCurrentGuestName(null);
+                                setOrders([]);
+                                setCartItems([]);
+                                setIsJoinModalOpen(true);
+                            }
                         }
                     }
                 }
@@ -249,7 +320,7 @@ export function GuestAppShell({
             retryTimers.forEach((t) => window.clearTimeout(t));
             supabase.removeChannel(channel);
         };
-    }, [restaurant.id, session?.id, table.active_session_id, table.id]);
+    }, [restaurant.id, restaurant.slug, router, session?.id, storageKey, table.active_session_id, table.id]);
 
     // Cart calculations
     const cartCount = useMemo(() => {
@@ -268,6 +339,14 @@ export function GuestAppShell({
         return orders.filter((o) => o.status !== 'SERVED' && o.status !== 'CANCELLED');
     }, [orders]);
 
+    const trackerHeadline = useMemo(() => {
+        if (activeOrders.some((o) => o.status === 'READY')) return 'Food Ready for Pickup!';
+        if (activeOrders.some((o) => o.status === 'IN_KITCHEN')) return 'Cooking in Kitchen';
+        if (activeOrders.some((o) => o.status === 'ON_HOLD')) return 'Order Paused by Kitchen';
+        if (activeOrders.some((o) => o.status === 'PENDING_APPROVAL')) return 'Awaiting Waiter Approval';
+        return 'Orders Placed';
+    }, [activeOrders]);
+
     return (
         <div className="min-h-screen bg-background md:bg-zinc-100/70 dark:md:bg-zinc-950 flex justify-center items-start md:py-8 md:px-4">
             {/* Desktop Elevated Mobile Phone Container (max-w-[440px]) */}
@@ -279,6 +358,7 @@ export function GuestAppShell({
                     sessionId={session?.id || null}
                     guests={session?.guests || []}
                     currentGuestName={currentGuestName}
+                    orders={orders}
                 />
 
                 {/* Menu Explorer */}
@@ -343,7 +423,7 @@ export function GuestAppShell({
                                 <span aria-hidden="true" className="size-2.5 shrink-0 rounded-full bg-brand ring-4 ring-white/10" />
                                 <span className="min-w-0">
                                     <span className="block text-sm leading-tight font-bold">
-                                        {activeOrders.length > 0 ? 'Cooking in Kitchen' : 'Orders Placed'}
+                                        {trackerHeadline}
                                     </span>
                                     <span className="block text-xs font-medium text-zinc-300">
                                         {orders.length} {orders.length === 1 ? 'order' : 'orders'} · Tap to track live
@@ -368,6 +448,16 @@ export function GuestAppShell({
                     guestName={currentGuestName || ''}
                     isOpen={isDishOpen}
                     onClose={() => setIsDishOpen(false)}
+                    onItemAdded={(addedItem) => {
+                        if (!addedItem) return;
+                        setCartItems((prev) => {
+                            const exists = prev.some((c) => c.id === addedItem.id);
+                            if (exists) {
+                                return prev.map((c) => (c.id === addedItem.id ? addedItem : c));
+                            }
+                            return [...prev, addedItem];
+                        });
+                    }}
                 />
 
                 {/* Shared Cart Drawer */}

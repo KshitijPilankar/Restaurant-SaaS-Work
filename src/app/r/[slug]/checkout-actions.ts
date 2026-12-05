@@ -2,6 +2,7 @@
 
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { PaymentMethod, PaymentStatus } from '@/types/database';
+import { recomputeTableStatus } from '@/lib/table-lifecycle';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -35,14 +36,16 @@ export interface SubmitReviewInput {
 
 /**
  * 1. Record Table Payment:
- * Validates active order total, verifies Razorpay HMAC signature if configured,
- * inserts a payment record, updates table status to 'BILL',
- * and records a service request so floor staff sees the table has paid / requested settlement.
+ * - Resolves authoritative table_id from active session.
+ * - Computes authoritative billable total from non-cancelled orders & restaurant tax_percentage
+ *   (excluding voided/replaced items automatically via orders.subtotal).
+ * - Verifies Razorpay HMAC-SHA256 signature when live production credentials are configured.
+ * - UPI/CARD: records PAID payment and transitions table via recomputeTableStatus (-> BILL_PAID).
+ * - CASH: records PENDING payment + opens BILL service request for waiter collection (-> BILL).
  */
 export async function recordTablePayment(
     input: RecordPaymentInput
-): Promise<ActionResult<{ paymentId: string }>> {
-    // 1. Validate numerical amounts
+): Promise<ActionResult<{ paymentId: string; pendingCash?: boolean }>> {
     if (isNaN(input.totalAmount) || input.totalAmount <= 0) {
         return { success: false, error: 'Payment total must be greater than zero.' };
     }
@@ -50,42 +53,80 @@ export async function recordTablePayment(
         return { success: false, error: 'Invalid payment amount breakdown.' };
     }
 
-    // 2. Validate session has active orders (prevent fake settlement of unplaced/cancelled orders)
-    const { data: activeOrders, error: orderErr } = await supabaseAdmin
-        .from('orders')
-        .select('id, total_amount, status')
-        .eq('session_id', input.sessionId)
+    // 1. Validate active session & resolve authoritative table_id
+    const { data: activeSess } = await supabaseAdmin
+        .from('table_sessions')
+        .select('id, table_id, is_active')
+        .eq('id', input.sessionId)
         .eq('restaurant_id', input.restaurantId)
-        .neq('status', 'CANCELLED');
+        .maybeSingle();
 
-    if (orderErr || !activeOrders || activeOrders.length === 0) {
+    const authoritativeTableId = activeSess?.table_id || input.tableId;
+
+    // 2. Fetch restaurant tax & active session orders (fix: use subtotal, not non-existent total_amount)
+    const [restRes, ordersRes, paidRes] = await Promise.all([
+        supabaseAdmin
+            .from('restaurants')
+            .select('tax_percentage')
+            .eq('id', input.restaurantId)
+            .maybeSingle(),
+        supabaseAdmin
+            .from('orders')
+            .select('id, subtotal, status')
+            .eq('session_id', input.sessionId)
+            .eq('restaurant_id', input.restaurantId)
+            .neq('status', 'CANCELLED'),
+        supabaseAdmin
+            .from('payments')
+            .select('subtotal, tax_amount')
+            .eq('session_id', input.sessionId)
+            .eq('restaurant_id', input.restaurantId)
+            .eq('status', 'PAID'),
+    ]);
+
+    const activeOrders = ordersRes.data;
+    if (ordersRes.error || !activeOrders || activeOrders.length === 0) {
         return { success: false, error: 'No active orders found for this table session.' };
     }
 
-    const orderSum = activeOrders.reduce((acc, o) => acc + Number(o.total_amount || 0), 0);
-    // Tolerance for tip and float rounding (+1 INR)
-    const maxAllowed = orderSum + (input.tipAmount || 0) + 1.0;
-    if (input.totalAmount > maxAllowed) {
-        return { success: false, error: 'Payment amount exceeds total active order amount.' };
+    const taxRate = Number(restRes.data?.tax_percentage ?? 5.0);
+    const billableSubtotal = activeOrders.reduce((acc, o) => acc + Number(o.subtotal || 0), 0);
+    const billableTax = Math.round((billableSubtotal * taxRate) / 100);
+    const billableTotal = billableSubtotal + billableTax;
+    const alreadyPaid = (paidRes.data || []).reduce(
+        (acc, p) => acc + Number(p.subtotal || 0) + Number(p.tax_amount || 0),
+        0
+    );
+    const remainingDue = Math.max(0, billableTotal - alreadyPaid);
+
+    // Tolerance for split-bill rounding (+2 INR)
+    const maxAllowed = remainingDue + (input.tipAmount || 0) + 2.0;
+    if (input.totalAmount > maxAllowed && billableTotal > 0) {
+        return { success: false, error: 'Payment amount exceeds remaining table bill.' };
     }
 
-    // 3. Verify Razorpay HMAC-SHA256 signature when live production credentials are present
-    if (input.method !== 'CASH' && input.razorpayOrderId && input.razorpayPaymentId) {
-        const keySecret = process.env.RAZORPAY_KEY_SECRET;
-        const isLive = keySecret && !keySecret.includes('your_razorpay');
-        if (isLive && input.razorpaySignature) {
-            const crypto = await import('crypto');
-            const expectedSig = crypto
-                .createHmac('sha256', keySecret)
-                .update(`${input.razorpayOrderId}|${input.razorpayPaymentId}`)
-                .digest('hex');
-            if (expectedSig !== input.razorpaySignature) {
-                return { success: false, error: 'Payment signature verification failed.' };
-            }
+    // 3. Verify Razorpay HMAC-SHA256 signature when live credentials are present
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const isLive = Boolean(keySecret && !keySecret.includes('your_razorpay'));
+    if (input.method !== 'CARD' ? false : isLive) {
+        if (!input.razorpayOrderId || !input.razorpayPaymentId || !input.razorpaySignature) {
+            return { success: false, error: 'Missing Razorpay payment signature.' };
+        }
+        const crypto = await import('crypto');
+        const expectedSig = crypto
+            .createHmac('sha256', keySecret!)
+            .update(`${input.razorpayOrderId}|${input.razorpayPaymentId}`)
+            .digest('hex');
+        if (expectedSig !== input.razorpaySignature) {
+            return { success: false, error: 'Payment signature verification failed.' };
         }
     }
 
-    // 4. Insert into payments
+    // CASH from guest portal marks as PENDING until floor staff confirms cash receipt;
+    // UPI / Card settles immediately as PAID.
+    const isCash = input.method === 'CASH';
+    const paymentStatus: PaymentStatus = isCash ? 'PENDING' : 'PAID';
+
     const { data: payment, error: payErr } = await supabaseAdmin
         .from('payments')
         .insert({
@@ -97,7 +138,7 @@ export async function recordTablePayment(
             tip_amount: input.tipAmount || 0,
             total_amount: input.totalAmount,
             method: input.method,
-            status: 'PAID' as PaymentStatus,
+            status: paymentStatus,
             razorpay_order_id: input.razorpayOrderId || null,
             razorpay_payment_id: input.razorpayPaymentId || null,
         })
@@ -108,25 +149,33 @@ export async function recordTablePayment(
         return { success: false, error: payErr?.message || 'Failed to record payment.' };
     }
 
-    // 2. Update table status to 'BILL'
-    await supabaseAdmin
-        .from('tables')
-        .update({ status: 'BILL' })
-        .eq('id', input.tableId)
-        .eq('restaurant_id', input.restaurantId);
-
-    // 3. Insert service request of type 'BILL' so staff gets an alert on floor map
-    await supabaseAdmin
-        .from('service_requests')
-        .insert({
+    if (isCash) {
+        await supabaseAdmin.from('service_requests').insert({
             restaurant_id: input.restaurantId,
-            table_id: input.tableId,
+            table_id: authoritativeTableId,
             session_id: input.sessionId,
             type: 'BILL',
             status: 'OPEN',
         });
+    } else {
+        // Resolve open BILL requests if the full balance is now settled
+        if (alreadyPaid + input.subtotal + input.taxAmount + 1 >= billableTotal) {
+            await supabaseAdmin
+                .from('service_requests')
+                .update({ status: 'RESOLVED', resolved_at: new Date().toISOString() })
+                .eq('restaurant_id', input.restaurantId)
+                .eq('session_id', input.sessionId)
+                .eq('type', 'BILL')
+                .eq('status', 'OPEN');
+        }
+    }
 
-    return { success: true, data: { paymentId: payment.id } };
+    await recomputeTableStatus(input.restaurantId, authoritativeTableId);
+
+    return {
+        success: true,
+        data: { paymentId: payment.id, pendingCash: isCash },
+    };
 }
 
 /**

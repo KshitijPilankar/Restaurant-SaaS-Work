@@ -1,13 +1,38 @@
 export type TenantStatus = 'DEMO' | 'TRIAL' | 'ACTIVE' | 'PAUSED';
 export type StaffRole = 'OWNER' | 'WAITER' | 'KITCHEN';
-export type TableStatus = 'FREE' | 'ORDERING' | 'PENDING_APPROVAL' | 'EATING' | 'HELP' | 'BILL';
+export type TableStatus =
+    | 'FREE'
+    | 'OCCUPIED'
+    | 'ORDERING'
+    | 'NEW_ORDER'
+    | 'PENDING_APPROVAL'
+    | 'COOKING'
+    | 'FOOD_READY'
+    | 'EATING'
+    | 'HELP'
+    | 'BILL'
+    | 'BILL_PAID';
 export type SpiceLevel = 'NONE' | 'MILD' | 'MEDIUM' | 'SPICY';
-export type OrderStatus = 'PENDING_APPROVAL' | 'IN_KITCHEN' | 'READY' | 'SERVED' | 'CANCELLED';
-export type ItemPrepStatus = 'QUEUED' | 'PREPARING' | 'READY' | 'SERVED';
-export type RequestType = 'WATER' | 'NAPKINS' | 'WAITER' | 'BILL';
+export type OrderStatus =
+    | 'PENDING_APPROVAL'
+    | 'IN_KITCHEN'
+    | 'ON_HOLD'
+    | 'READY'
+    | 'SERVED'
+    | 'CANCELLED';
+export type ItemPrepStatus =
+    | 'QUEUED'
+    | 'PREPARING'
+    | 'READY'
+    | 'SERVED'
+    | 'REPLACED'
+    | 'VOIDED';
+export type RequestType = 'WATER' | 'NAPKINS' | 'WAITER' | 'BILL' | 'DISH_ISSUE';
 export type RequestStatus = 'OPEN' | 'RESOLVED';
 export type PaymentMethod = 'UPI' | 'CARD' | 'CASH';
 export type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED';
+export type IncidentResolution = 'REMAKE' | 'REPLACE_OTHER' | 'VOID_ONLY';
+export type IncidentStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED';
 
 export interface DishVariant {
     name: string;
@@ -128,6 +153,12 @@ export interface Order {
     placed_by_name: string;
     status: OrderStatus;
     subtotal: number;
+    is_replacement?: boolean;
+    parent_order_id?: string | null;
+    replacement_reason?: string | null;
+    held_at?: string | null;
+    hold_reason?: string | null;
+    served_at?: string | null;
     approved_at: string | null;
     ready_at: string | null;
     created_at: string;
@@ -146,7 +177,19 @@ export interface OrderItem {
     ordered_by_name: string;
     notes: string | null;
     prep_status: ItemPrepStatus;
+    is_voided?: boolean;
+    void_reason?: string | null;
+    voided_at?: string | null;
+    replaced_by_order_id?: string | null;
     created_at: string;
+}
+
+export interface ServiceRequestMetadata {
+    order_id?: string;
+    order_item_id?: string;
+    item_name?: string;
+    reason?: string;
+    reported_by_name?: string;
 }
 
 export interface ServiceRequest {
@@ -156,6 +199,32 @@ export interface ServiceRequest {
     session_id: string | null;
     type: RequestType;
     status: RequestStatus;
+    notes?: string | null;
+    metadata?: ServiceRequestMetadata | null;
+    created_at: string;
+    resolved_at: string | null;
+}
+
+export interface DishIncident {
+    id: string;
+    restaurant_id: string;
+    table_id: string;
+    table_code: string;
+    session_id: string | null;
+    order_id: string;
+    order_item_id: string | null;
+    replacement_order_id: string | null;
+    service_request_id: string | null;
+    original_dish: string;
+    replacement_dish: string | null;
+    quantity_affected: number;
+    wastage_cost: number;
+    reason: string;
+    notes: string | null;
+    resolution: IncidentResolution;
+    reported_by: 'GUEST' | 'STAFF';
+    reported_by_staff: string | null;
+    status: IncidentStatus;
     created_at: string;
     resolved_at: string | null;
 }

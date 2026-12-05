@@ -11,6 +11,7 @@ import {
     Order,
     Review,
     StaffUser,
+    DishIncident,
 } from '@/types/database';
 import { getStaffSession } from '@/app/staff/[slug]/actions';
 import { StaffPinGate } from '@/components/staff/StaffPinGate';
@@ -114,6 +115,19 @@ export default async function RestaurantAdminPage({ params }: AdminPageProps) {
         (staffRes.data || []) as Pick<StaffUser, 'id' | 'name' | 'role' | 'pin_code' | 'is_active'>[]
     ).map((s) => ({ id: s.id, name: s.name, role: s.role, pin: s.pin_code, active: s.is_active }));
 
+    let incidents: DishIncident[] = [];
+    try {
+        const { data: incData } = await supabaseAdmin
+            .from('dish_incidents')
+            .select('*')
+            .eq('restaurant_id', rest.id)
+            .order('created_at', { ascending: false })
+            .limit(100);
+        if (incData) incidents = incData as DishIncident[];
+    } catch {
+        incidents = [];
+    }
+
     return (
         <OwnerAdminDashboard
             restaurant={rest}
@@ -124,6 +138,7 @@ export default async function RestaurantAdminPage({ params }: AdminPageProps) {
             payments={(paymentsRes.data || []) as Payment[]}
             orders={(ordersRes.data || []) as Order[]}
             reviews={(reviewsRes.data || []) as Review[]}
+            incidents={incidents}
             adminName={staffSession.name}
             staff={staff}
         />

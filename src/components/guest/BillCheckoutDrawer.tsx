@@ -59,21 +59,32 @@ export function BillCheckoutDrawer({
         return orders.filter((o) => o.status !== 'CANCELLED');
     }, [orders]);
 
-    // Compute Base Bill
+    // Compute Base Bill excluding VOIDED / REPLACED items
     const totalSubtotal = useMemo(() => {
-        return validOrders.reduce((sum, o) => sum + Number(o.subtotal), 0);
+        return validOrders.reduce((sum, o) => {
+            if (o.order_items && o.order_items.length > 0) {
+                const itemsSum = o.order_items
+                    .filter((oi) => !oi.is_voided && oi.prep_status !== 'VOIDED' && oi.prep_status !== 'REPLACED')
+                    .reduce((s, oi) => s + Number(oi.unit_price) * oi.quantity, 0);
+                return sum + itemsSum;
+            }
+            return sum + Number(o.subtotal);
+        }, 0);
     }, [validOrders]);
 
     const taxRate = Number(restaurant.tax_percentage) || 5.0;
     const totalTax = Math.round((totalSubtotal * taxRate) / 100);
     const fullBillWithoutTip = totalSubtotal + totalTax;
 
-    // Itemized grouped by diner
+    // Itemized grouped by diner (excluding voided/replaced items)
     const dinerBreakdown = useMemo(() => {
         const map = new Map<string, { items: OrderItem[]; subtotal: number }>();
 
         for (const ord of validOrders) {
             for (const item of ord.order_items || []) {
+                if (item.is_voided || item.prep_status === 'VOIDED' || item.prep_status === 'REPLACED') {
+                    continue;
+                }
                 const diner = item.ordered_by_name || 'Guest';
                 const current = map.get(diner) || { items: [], subtotal: 0 };
                 const itemCost = Number(item.unit_price) * item.quantity;

@@ -229,6 +229,19 @@
   animation: borderBeat 1.2s ease-in-out infinite;
 }
 
+.animate-countdown {
+  animation: countdown 5s linear forwards;
+}
+
+@keyframes countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
 .animate-fadeIn {
   animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }

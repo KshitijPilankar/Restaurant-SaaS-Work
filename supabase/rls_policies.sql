@@ -20,6 +20,7 @@ ALTER TABLE order_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE service_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dish_incidents ENABLE ROW LEVEL SECURITY;
 
 -- -----------------------------------------------------------------------------
 -- 2. Service Role Bypass (For Next.js Server Actions using SUPABASE_SERVICE_ROLE_KEY)
@@ -40,7 +41,8 @@ DECLARE
         'order_items',
         'service_requests',
         'payments',
-        'reviews'
+        'reviews',
+        'dish_incidents'
     ];
 BEGIN
     FOREACH tbl IN ARRAY tables LOOP
@@ -212,6 +214,33 @@ CREATE POLICY staff_users_public_read ON staff_users
     USING (false);
 -- Note: Staff authentication and PIN verification are executed server-side
 -- via Next.js Server Actions using the Supabase Service Role client.
+
+-- 3.13 dish_incidents: Direct public reads/writes are blocked; all incident logging
+-- and Owner/Super Admin audit queries run server-side via service_role.
+DROP POLICY IF EXISTS dish_incidents_public_read ON dish_incidents;
+CREATE POLICY dish_incidents_public_read ON dish_incidents
+    FOR SELECT
+    TO anon, authenticated
+    USING (false);
+
+DROP POLICY IF EXISTS dish_incidents_public_insert ON dish_incidents;
+CREATE POLICY dish_incidents_public_insert ON dish_incidents
+    FOR INSERT
+    TO anon, authenticated
+    WITH CHECK (false);
+
+DROP POLICY IF EXISTS dish_incidents_public_update ON dish_incidents;
+CREATE POLICY dish_incidents_public_update ON dish_incidents
+    FOR UPDATE
+    TO anon, authenticated
+    USING (false)
+    WITH CHECK (false);
+
+DROP POLICY IF EXISTS dish_incidents_public_delete ON dish_incidents;
+CREATE POLICY dish_incidents_public_delete ON dish_incidents
+    FOR DELETE
+    TO anon, authenticated
+    USING (false);
 
 -- =============================================================================
 -- End of RLS Policies Script

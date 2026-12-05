@@ -1,7 +1,13 @@
 'use server';
 
 import { supabaseAdmin } from '@/lib/supabase/server';
-import { TableGuest, CartItem, Order, OrderItem, RequestType } from '@/types/database';
+import {
+    TableGuest,
+    CartItem,
+    RequestType,
+    ServiceRequestMetadata,
+} from '@/types/database';
+import { recomputeTableStatus, updateTableStatusSafe } from '@/lib/table-lifecycle';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -93,6 +99,10 @@ export async function joinOrCreateTableSession(
                 return { success: false, error: 'Failed to join table session.' };
             }
 
+            if (table.status === 'FREE') {
+                await recomputeTableStatus(restaurantId, tableId);
+            }
+
             return {
                 success: true,
                 data: {
@@ -123,19 +133,18 @@ export async function joinOrCreateTableSession(
         return { success: false, error: `Failed to create table session: ${sessionInsertErr.message}` };
     }
 
-    // 4. Link session to table and set status to ORDERING
+    // 4. Link session to table and mark OCCUPIED (fallback to ORDERING if legacy enum)
     const { error: tableUpdateErr } = await supabaseAdmin
         .from('tables')
-        .update({
-            active_session_id: newSessionId,
-            status: 'ORDERING',
-        })
+        .update({ active_session_id: newSessionId })
         .eq('id', tableId)
         .eq('restaurant_id', restaurantId);
 
     if (tableUpdateErr) {
         return { success: false, error: 'Failed to update table status.' };
     }
+
+    await updateTableStatusSafe(restaurantId, tableId, 'OCCUPIED');
 
     return {
         success: true,
@@ -323,6 +332,21 @@ export async function placeSharedOrder(
     sessionId: string,
     placedByName: string
 ): Promise<ActionResult<{ orderId: string }>> {
+    // 0. Resolve authoritative table_id from active session (handles mid-session table transfers)
+    const { data: activeSession } = await supabaseAdmin
+        .from('table_sessions')
+        .select('id, table_id, is_active')
+        .eq('id', sessionId)
+        .eq('restaurant_id', restaurantId)
+        .eq('is_active', true)
+        .maybeSingle();
+
+    if (!activeSession) {
+        return { success: false, error: 'Table session is closed or invalid.' };
+    }
+
+    const authoritativeTableId = activeSession.table_id || tableId;
+
     // 1. Fetch current cart items
     const { data: cartItems, error: cartErr } = await supabaseAdmin
         .from('cart_items')
@@ -355,7 +379,7 @@ export async function placeSharedOrder(
         .from('orders')
         .insert({
             restaurant_id: restaurantId,
-            table_id: tableId,
+            table_id: authoritativeTableId,
             session_id: sessionId,
             placed_by_name: placedByName || 'Table Guest',
             status: 'PENDING_APPROVAL',
@@ -401,47 +425,72 @@ export async function placeSharedOrder(
         .eq('restaurant_id', restaurantId)
         .eq('session_id', sessionId);
 
-    // 7. Update table status to PENDING_APPROVAL
-    await supabaseAdmin
-        .from('tables')
-        .update({ status: 'PENDING_APPROVAL' })
-        .eq('id', tableId)
-        .eq('restaurant_id', restaurantId);
+    // 7. Recompute table status -> NEW_ORDER (awaiting waiter approval)
+    await recomputeTableStatus(restaurantId, authoritativeTableId);
 
     return { success: true, data: { orderId: order.id } };
 }
 
 /**
- * 5. Create Service Request (Call Waiter / Water / Napkins / Bill):
- * Scoped to restaurant_id and table_id.
+ * 5. Create Service Request (Call Waiter / Water / Napkins / Bill / Dish Issue):
+ * Scoped to restaurant_id and authoritative table_id.
  */
 export async function createServiceRequest(
     restaurantId: string,
     tableId: string,
     sessionId: string | null,
-    type: RequestType
+    type: RequestType,
+    details?: { notes?: string | null; metadata?: ServiceRequestMetadata | null }
 ): Promise<ActionResult> {
-    const { error } = await supabaseAdmin
-        .from('service_requests')
-        .insert({
-            restaurant_id: restaurantId,
-            table_id: tableId,
-            session_id: sessionId || null,
-            type,
-            status: 'OPEN',
+    let authoritativeTableId = tableId;
+    if (sessionId) {
+        const { data: activeSess } = await supabaseAdmin
+            .from('table_sessions')
+            .select('table_id')
+            .eq('id', sessionId)
+            .eq('restaurant_id', restaurantId)
+            .eq('is_active', true)
+            .maybeSingle();
+        if (activeSess?.table_id) {
+            authoritativeTableId = activeSess.table_id;
+        }
+    }
+
+    const basePayload = {
+        restaurant_id: restaurantId,
+        table_id: authoritativeTableId,
+        session_id: sessionId || null,
+        type,
+        status: 'OPEN' as const,
+    };
+
+    const extendedPayload =
+        details && (details.notes || details.metadata)
+            ? {
+                  ...basePayload,
+                  notes: details.notes?.trim() || null,
+                  metadata: details.metadata || {},
+              }
+            : basePayload;
+
+    let { error } = await supabaseAdmin.from('service_requests').insert(extendedPayload);
+
+    // Graceful fallback if migration has not yet added DISH_ISSUE enum / notes / metadata
+    if (error && (error.code === '22P02' || error.code === 'PGRST204' || error.message?.includes('column'))) {
+        const fallbackType = type === 'DISH_ISSUE' ? 'WAITER' : type;
+        const retry = await supabaseAdmin.from('service_requests').insert({
+            ...basePayload,
+            type: fallbackType,
         });
+        error = retry.error;
+    }
 
     if (error) {
         return { success: false, error: error.message };
     }
 
-    // Update table status to reflect service request
-    const targetStatus = type === 'BILL' ? 'BILL' : 'HELP';
-    await supabaseAdmin
-        .from('tables')
-        .update({ status: targetStatus })
-        .eq('id', tableId)
-        .eq('restaurant_id', restaurantId);
+    // Recompute table status -> HELP (or BILL)
+    await recomputeTableStatus(restaurantId, authoritativeTableId);
 
     return { success: true };
 }

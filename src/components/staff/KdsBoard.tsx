@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useTransition, useMemo } from 'react';
+import React, { useState, useEffect, useTransition, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
     ChefHat,
@@ -13,6 +13,10 @@ import {
     UtensilsCrossed,
     Check,
     AlertTriangle,
+    PauseCircle,
+    PlayCircle,
+    RotateCcw,
+    Ban,
 } from 'lucide-react';
 import {
     Restaurant,
@@ -21,12 +25,14 @@ import {
     OrderItem,
     RestaurantTable,
     ItemPrepStatus,
-    OrderStatus,
 } from '@/types/database';
 import { createClient } from '@/lib/supabase/client';
 import {
     updateOrderItemPrepStatus,
     bumpOrderReady,
+    holdOrder,
+    resumeOrder,
+    revertOrderReady,
     logoutStaff,
 } from '@/app/staff/[slug]/actions';
 
@@ -42,6 +48,13 @@ interface KdsBoardProps {
     staffName: string;
 }
 
+interface UndoBannerState {
+    orderId: string;
+    tableCode: string;
+    orderNumber: number;
+    secondsLeft: number;
+}
+
 export function KdsBoard({
     restaurant,
     stations,
@@ -55,6 +68,11 @@ export function KdsBoard({
     const [audioUnlocked, setAudioUnlocked] = useState(false);
     const [now, setNow] = useState<number>(Date.now());
     const [isActionPending, startActionTransition] = useTransition();
+    const [undoBanner, setUndoBanner] = useState<UndoBannerState | null>(null);
+    const [actionError, setActionError] = useState<string | null>(null);
+
+    const audioUnlockedRef = useRef(audioUnlocked);
+    audioUnlockedRef.current = audioUnlocked;
 
     // Tick every 15s to update elapsed timers
     useEffect(() => {
@@ -62,11 +80,27 @@ export function KdsBoard({
         return () => clearInterval(interval);
     }, []);
 
+    // 5-second countdown for the Undo Ready banner
+    useEffect(() => {
+        if (!undoBanner) return;
+        if (undoBanner.secondsLeft <= 0) {
+            setUndoBanner(null);
+            return;
+        }
+        const timer = window.setTimeout(() => {
+            setUndoBanner((prev) =>
+                prev ? (prev.secondsLeft <= 1 ? null : { ...prev, secondsLeft: prev.secondsLeft - 1 }) : null
+            );
+        }, 1000);
+        return () => window.clearTimeout(timer);
+    }, [undoBanner]);
+
     // Audio chime for new kitchen orders
     const playOrderChime = () => {
-        if (!audioUnlocked || typeof window === 'undefined') return;
+        if (!audioUnlockedRef.current || typeof window === 'undefined') return;
         try {
-            const ctx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+            const ctx = new (window.AudioContext ||
+                (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
 
@@ -85,9 +119,44 @@ export function KdsBoard({
         }
     };
 
-    // Supabase Realtime Listener
+    // Supabase Realtime Listener (handles approvals, hold/resume, replacements, and item updates)
     useEffect(() => {
         const supabase = createClient();
+        let disposed = false;
+        const retryTimers: number[] = [];
+
+        const mergeOrderItems = (orderId: string, items: OrderItem[]) => {
+            if (items.length === 0) return;
+            setOrders((prev) =>
+                prev.map((ord) => {
+                    if (ord.id !== orderId) return ord;
+                    const byId = new Map((ord.order_items || []).map((oi) => [oi.id, oi]));
+                    for (const item of items) {
+                        byId.set(item.id, item);
+                    }
+                    return { ...ord, order_items: Array.from(byId.values()) };
+                })
+            );
+        };
+
+        const hydrateOrderItems = async (orderId: string, attempt = 0) => {
+            const { data } = await supabase
+                .from('order_items')
+                .select('*')
+                .eq('restaurant_id', restaurant.id)
+                .eq('order_id', orderId);
+            if (disposed) return;
+            if (data && data.length > 0) {
+                mergeOrderItems(orderId, data as OrderItem[]);
+            } else if (attempt < 3) {
+                retryTimers.push(
+                    window.setTimeout(() => void hydrateOrderItems(orderId, attempt + 1), 500 * (attempt + 1))
+                );
+            }
+        };
+
+        const isKdsStatus = (status: string) =>
+            status === 'IN_KITCHEN' || status === 'ON_HOLD' || status === 'READY';
 
         const channel = supabase
             .channel(`room:tenant:${restaurant.id}:kds`)
@@ -97,18 +166,32 @@ export function KdsBoard({
                 (payload) => {
                     if (payload.eventType === 'INSERT') {
                         const newOrd = payload.new as OrderWithItems;
-                        if (newOrd.status === 'IN_KITCHEN' || newOrd.status === 'READY') {
-                            setOrders((prev) => [newOrd, ...prev]);
+                        if (isKdsStatus(newOrd.status)) {
+                            setOrders((prev) => {
+                                if (prev.some((o) => o.id === newOrd.id)) return prev;
+                                return [...prev, newOrd];
+                            });
+                            void hydrateOrderItems(newOrd.id);
                             playOrderChime();
                         }
                     } else if (payload.eventType === 'UPDATE') {
                         const updated = payload.new as OrderWithItems;
-                        if (updated.status === 'SERVED' || updated.status === 'CANCELLED') {
+                        if (!isKdsStatus(updated.status)) {
                             setOrders((prev) => prev.filter((o) => o.id !== updated.id));
                         } else {
-                            setOrders((prev) =>
-                                prev.map((o) => (o.id === updated.id ? { ...o, ...updated } : o))
-                            );
+                            let wasKnown = false;
+                            setOrders((prev) => {
+                                const exists = prev.some((o) => o.id === updated.id);
+                                wasKnown = exists;
+                                if (exists) {
+                                    return prev.map((o) => (o.id === updated.id ? { ...o, ...updated } : o));
+                                }
+                                return [...prev, updated];
+                            });
+                            if (!wasKnown) {
+                                void hydrateOrderItems(updated.id);
+                                playOrderChime();
+                            }
                         }
                     }
                 }
@@ -117,32 +200,31 @@ export function KdsBoard({
                 'postgres_changes',
                 { event: '*', schema: 'public', table: 'order_items', filter: `restaurant_id=eq.${restaurant.id}` },
                 (payload) => {
-                    if (payload.eventType === 'UPDATE') {
-                        const updatedItem = payload.new as OrderItem;
-                        setOrders((prev) =>
-                            prev.map((ord) => {
-                                if (ord.id !== updatedItem.order_id) return ord;
-                                const items = (ord.order_items || []).map((oi) =>
-                                    oi.id === updatedItem.id ? updatedItem : oi
-                                );
-                                return { ...ord, order_items: items };
-                            })
-                        );
+                    if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+                        const item = payload.new as OrderItem;
+                        mergeOrderItems(item.order_id, [item]);
                     }
                 }
             )
             .subscribe();
 
         return () => {
+            disposed = true;
+            retryTimers.forEach((t) => window.clearTimeout(t));
             supabase.removeChannel(channel);
         };
-    }, [restaurant.id, audioUnlocked]);
+    }, [restaurant.id]);
 
-    // Filter orders for KDS: only active unserved kitchen orders
+    // Filter and prioritize replacement tickets first, then chronological
     const kitchenOrders = useMemo(() => {
-        return orders.filter(
-            (o) => o.status === 'IN_KITCHEN' || o.status === 'READY'
-        );
+        return orders
+            .filter((o) => o.status === 'IN_KITCHEN' || o.status === 'ON_HOLD' || o.status === 'READY')
+            .sort((a, b) => {
+                const aRep = a.is_replacement ? 1 : 0;
+                const bRep = b.is_replacement ? 1 : 0;
+                if (aRep !== bRep) return bRep - aRep;
+                return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+            });
     }, [orders]);
 
     // Station map
@@ -152,19 +234,99 @@ export function KdsBoard({
 
     // Actions
     const handleAdvanceItem = (itemId: string, currentStatus: ItemPrepStatus) => {
+        if (currentStatus === 'VOIDED' || currentStatus === 'REPLACED') return;
         let nextStatus: ItemPrepStatus = 'PREPARING';
         if (currentStatus === 'QUEUED') nextStatus = 'PREPARING';
         else if (currentStatus === 'PREPARING') nextStatus = 'READY';
         else if (currentStatus === 'READY') nextStatus = 'READY';
 
+        setActionError(null);
         startActionTransition(async () => {
-            await updateOrderItemPrepStatus(restaurant.id, itemId, nextStatus, restaurant.slug);
+            const res = await updateOrderItemPrepStatus(restaurant.id, itemId, nextStatus, restaurant.slug);
+            if (!res.success && res.error) setActionError(res.error);
         });
     };
 
-    const handleBumpReady = (orderId: string) => {
+    const handleBumpReady = (order: OrderWithItems) => {
+        setActionError(null);
+        const orderTable = tables.find((t) => t.id === order.table_id);
+
         startActionTransition(async () => {
-            await bumpOrderReady(restaurant.id, orderId, restaurant.slug);
+            const res = await bumpOrderReady(restaurant.id, order.id, restaurant.slug);
+            if (res.success) {
+                setOrders((prev) =>
+                    prev.map((o) => (o.id === order.id ? { ...o, status: 'READY', ready_at: new Date().toISOString() } : o))
+                );
+                setUndoBanner({
+                    orderId: order.id,
+                    tableCode: orderTable?.table_code || 'Table',
+                    orderNumber: order.order_number || 1,
+                    secondsLeft: 5,
+                });
+            } else if (res.error) {
+                setActionError(res.error);
+            }
+        });
+    };
+
+    const handleUndoReady = (orderId: string) => {
+        setActionError(null);
+        startActionTransition(async () => {
+            const res = await revertOrderReady(restaurant.id, orderId, restaurant.slug);
+            if (res.success) {
+                setUndoBanner(null);
+                setOrders((prev) =>
+                    prev.map((o) =>
+                        o.id === orderId
+                            ? {
+                                  ...o,
+                                  status: 'IN_KITCHEN',
+                                  ready_at: null,
+                                  order_items: (o.order_items || []).map((oi) =>
+                                      !oi.is_voided && oi.prep_status === 'READY'
+                                          ? { ...oi, prep_status: 'PREPARING' }
+                                          : oi
+                                  ),
+                              }
+                            : o
+                    )
+                );
+            } else {
+                setUndoBanner(null);
+                setActionError(res.error || 'Could not undo ready state.');
+            }
+        });
+    };
+
+    const handleHoldOrder = (orderId: string) => {
+        setActionError(null);
+        startActionTransition(async () => {
+            const res = await holdOrder(restaurant.id, orderId, 'Paced by kitchen', restaurant.slug);
+            if (res.success) {
+                setOrders((prev) =>
+                    prev.map((o) =>
+                        o.id === orderId ? { ...o, status: 'ON_HOLD', hold_reason: 'Paced by kitchen' } : o
+                    )
+                );
+            } else if (res.error) {
+                setActionError(res.error);
+            }
+        });
+    };
+
+    const handleResumeOrder = (orderId: string) => {
+        setActionError(null);
+        startActionTransition(async () => {
+            const res = await resumeOrder(restaurant.id, orderId, restaurant.slug);
+            if (res.success) {
+                setOrders((prev) =>
+                    prev.map((o) =>
+                        o.id === orderId ? { ...o, status: 'IN_KITCHEN', hold_reason: null } : o
+                    )
+                );
+            } else if (res.error) {
+                setActionError(res.error);
+            }
         });
     };
 
@@ -176,10 +338,20 @@ export function KdsBoard({
     };
 
     // Timer state for a ticket. Thresholds follow the PRD: under 8 min on time, 8 to 15 slow, 15+ overdue.
-    // State is carried by color, an icon and a word, never by color alone.
-    const getTimerConf = (startTime: string) => {
+    const getTimerConf = (startTime: string, isOnHold: boolean) => {
         const start = new Date(startTime).getTime();
         const mins = Math.max(0, Math.floor((now - start) / 60000));
+
+        if (isOnHold) {
+            return {
+                mins,
+                label: 'On Hold',
+                Icon: PauseCircle,
+                border: 'border-amber-400',
+                text: 'text-amber-300',
+                overdue: false,
+            };
+        }
 
         if (mins < 8) {
             return {
@@ -219,6 +391,8 @@ export function KdsBoard({
         PREPARING: { label: 'Cooking', next: 'mark ready', chip: 'border-amber-400/60 bg-amber-500/15 text-amber-200', Icon: Flame },
         READY: { label: 'Ready', next: '', chip: 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200', Icon: Check },
         SERVED: { label: 'Served', next: '', chip: 'border-zinc-600 bg-zinc-800 text-zinc-300', Icon: Check },
+        REPLACED: { label: 'Replaced', next: '', chip: 'border-rose-600/60 bg-rose-950/60 text-rose-300', Icon: Ban },
+        VOIDED: { label: 'Voided', next: '', chip: 'border-rose-600/60 bg-rose-950/60 text-rose-300', Icon: Ban },
     };
 
     return (
@@ -286,7 +460,7 @@ export function KdsBoard({
                 </div>
             </header>
 
-            {/* Sound must be enabled once per session, or browsers block the order chime */}
+            {/* Sound unlock banner */}
             {!audioUnlocked && (
                 <button
                     type="button"
@@ -301,18 +475,74 @@ export function KdsBoard({
                 </button>
             )}
 
+            {/* Immediate 5-Second Undo Ready Safety Toast (fixed so it is never scrolled out of reach) */}
+            {undoBanner && (
+                <div
+                    role="status"
+                    aria-live="polite"
+                    className="animate-slideUp fixed inset-x-3 bottom-3 z-50 mx-auto max-w-2xl overflow-hidden rounded-2xl border-2 border-emerald-400 bg-zinc-900 shadow-2xl shadow-black/60"
+                >
+                    <div className="flex items-center gap-3 p-3 sm:p-4">
+                        <CheckCircle2 aria-hidden="true" className="size-8 shrink-0 text-emerald-300" />
+                        <div className="min-w-0 flex-1">
+                            <p className="truncate text-lg font-bold text-white">
+                                <span className="font-mono tabular-nums">{undoBanner.tableCode}</span>
+                                <span aria-hidden="true"> · </span>
+                                <span className="font-mono tabular-nums">KOT #{undoBanner.orderNumber}</span>
+                            </p>
+                            <p className="text-base text-emerald-200">Marked Ready for Pickup</p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => handleUndoReady(undoBanner.orderId)}
+                            disabled={isActionPending}
+                            className="inline-flex min-h-14 shrink-0 items-center gap-2 rounded-xl bg-amber-400 px-5 text-lg font-extrabold text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] disabled:opacity-60"
+                        >
+                            <RotateCcw aria-hidden="true" className="size-5" />
+                            <span>Undo</span>
+                            <span className="font-mono tabular-nums">{undoBanner.secondsLeft}s</span>
+                        </button>
+                    </div>
+                    <div className="h-1.5 bg-zinc-800" aria-hidden="true">
+                        <div
+                            key={undoBanner.orderId}
+                            className="animate-countdown h-full origin-left bg-amber-400"
+                        />
+                    </div>
+                </div>
+            )}
+
+            {actionError && (
+                <div
+                    role="alert"
+                    className="flex items-center justify-between gap-3 border-b border-red-700 bg-red-950/90 px-4 py-2.5 text-sm font-medium text-red-100 lg:px-8"
+                >
+                    <span>{actionError}</span>
+                    <button
+                        type="button"
+                        onClick={() => setActionError(null)}
+                        className="min-h-12 rounded-lg px-4 text-base font-bold underline"
+                    >
+                        Dismiss
+                    </button>
+                </div>
+            )}
+
             {/* Station filter */}
             <nav
                 aria-label="Kitchen stations"
                 className="scrollbar-none flex items-center gap-2 overflow-x-auto border-b border-border bg-card/60 px-4 py-2.5 lg:px-8"
             >
-                {[{ id: 'ALL', name: 'All Stations', count: kitchenOrders.length }, ...stations.map((st) => ({
-                    id: st.id,
-                    name: st.name,
-                    count: kitchenOrders.filter((o) =>
-                        (o.order_items || []).some((item) => item.station_id === st.id)
-                    ).length,
-                }))].map((st) => {
+                {[
+                    { id: 'ALL', name: 'All Stations', count: kitchenOrders.length },
+                    ...stations.map((st) => ({
+                        id: st.id,
+                        name: st.name,
+                        count: kitchenOrders.filter((o) =>
+                            (o.order_items || []).some((item) => item.station_id === st.id)
+                        ).length,
+                    })),
+                ].map((st) => {
                     const isActive = activeStationId === st.id;
                     return (
                         <button
@@ -334,7 +564,7 @@ export function KdsBoard({
             </nav>
 
             {/* Ticket board */}
-            <main className="mx-auto w-full max-w-[1800px] flex-1 px-4 py-6 lg:px-8">
+            <main className={`mx-auto w-full max-w-[1800px] flex-1 px-4 pt-6 lg:px-8 ${undoBanner ? 'pb-32' : 'pb-6'}`}>
                 {kitchenOrders.length === 0 ? (
                     <div className="flex h-96 flex-col items-center justify-center space-y-3 text-center">
                         <div className="flex size-20 items-center justify-center rounded-2xl border border-border bg-card text-zinc-500">
@@ -349,7 +579,9 @@ export function KdsBoard({
                     <ul className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                         {kitchenOrders.map((order) => {
                             const orderTable = tables.find((t) => t.id === order.table_id);
-                            const timer = getTimerConf(order.approved_at || order.created_at);
+                            const isOnHold = order.status === 'ON_HOLD';
+                            const isReplacement = Boolean(order.is_replacement);
+                            const timer = getTimerConf(order.approved_at || order.created_at, isOnHold);
 
                             // Items for the selected station only
                             const relevantItems = (order.order_items || []).filter((item) => {
@@ -359,23 +591,61 @@ export function KdsBoard({
 
                             if (relevantItems.length === 0) return null;
 
-                            const isAllReady = relevantItems.every((i) => i.prep_status === 'READY');
+                            const activeItems = relevantItems.filter(
+                                (i) => !i.is_voided && i.prep_status !== 'VOIDED' && i.prep_status !== 'REPLACED'
+                            );
+                            const isOrderReady =
+                                order.status === 'READY' ||
+                                (activeItems.length > 0 && activeItems.every((i) => i.prep_status === 'READY'));
                             const TimerIcon = timer.Icon;
+                            const cardBorder = isReplacement ? 'border-rose-500' : timer.border;
+                            const cardTint = isReplacement ? 'bg-rose-950/25' : isOnHold ? 'bg-amber-950/20' : 'bg-card';
 
                             return (
                                 <li
                                     key={order.id}
-                                    className={`relative flex flex-col gap-4 rounded-2xl border-4 bg-card p-4 shadow-xl ${timer.border}`}
+                                    className={`relative flex flex-col gap-4 rounded-2xl border-4 p-4 shadow-xl ${cardTint} ${cardBorder}`}
                                 >
-                                    {/* Overdue: only this border overlay beats, never the ticket text */}
-                                    {timer.overdue && (
+                                    {/* Overdue pulse only when actively cooking */}
+                                    {timer.overdue && !isOrderReady && !isOnHold && (
                                         <span
                                             aria-hidden="true"
                                             className="animate-borderBeat pointer-events-none absolute -inset-1 rounded-2xl border-4 border-red-400"
                                         />
                                     )}
 
-                                    {/* Ticket header: the elapsed timer is the biggest thing on the ticket */}
+                                    {/* High-Priority Replacement / Remake Banner */}
+                                    {isReplacement && (
+                                        <div className="flex items-start gap-3 rounded-xl border border-rose-400/70 bg-rose-950 px-3 py-2.5">
+                                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-rose-600 px-2.5 py-1 text-base font-extrabold tracking-wide text-white uppercase">
+                                                <RotateCcw aria-hidden="true" className="size-4" />
+                                                Priority
+                                            </span>
+                                            <div className="min-w-0">
+                                                <span className="block text-base font-bold text-rose-100">Replacement / Remake</span>
+                                                {order.replacement_reason && (
+                                                    <span className="block text-base text-rose-200">
+                                                        {order.replacement_reason}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* ON HOLD Banner */}
+                                    {isOnHold && (
+                                        <div className="flex items-center gap-3 rounded-xl border border-amber-400/60 bg-amber-950 px-3 py-2.5">
+                                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-2.5 py-1 text-base font-extrabold tracking-wide text-zinc-950 uppercase">
+                                                <PauseCircle aria-hidden="true" className="size-4" />
+                                                On Hold
+                                            </span>
+                                            <span className="min-w-0 break-words text-base text-amber-100">
+                                                {order.hold_reason || 'Paused by kitchen'}
+                                            </span>
+                                        </div>
+                                    )}
+
+                                    {/* Ticket header */}
                                     <div className="flex items-start justify-between gap-3">
                                         <div className="min-w-0 space-y-1">
                                             <p className="inline-block rounded-xl border border-zinc-600 bg-zinc-800 px-3 py-1 font-mono text-2xl font-black text-white">
@@ -405,10 +675,14 @@ export function KdsBoard({
                                         </span>
                                     </p>
 
-                                    {/* Items: each whole row is one big tap target that advances its status */}
+                                    {/* Items */}
                                     <ul className="divide-y divide-zinc-800 rounded-2xl border border-zinc-800 bg-background">
                                         {relevantItems.map((item) => {
-                                            const status = ITEM_STATUS[item.prep_status];
+                                            const isVoided =
+                                                Boolean(item.is_voided) ||
+                                                item.prep_status === 'VOIDED' ||
+                                                item.prep_status === 'REPLACED';
+                                            const status = ITEM_STATUS[item.prep_status] || ITEM_STATUS.QUEUED;
                                             const StatusIcon = status.Icon;
                                             const isReady = item.prep_status === 'READY';
                                             const stationName = item.station_id ? stationMap.get(item.station_id) : null;
@@ -417,9 +691,12 @@ export function KdsBoard({
                                                 <li key={item.id}>
                                                     <button
                                                         type="button"
+                                                        disabled={isVoided}
                                                         onClick={() => handleAdvanceItem(item.id, item.prep_status)}
-                                                        aria-label={`${item.quantity} ${item.item_name}, ${status.label}.${status.next ? ` Tap to ${status.next}.` : ""}`}
-                                                        className="flex min-h-16 w-full items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors hover:bg-zinc-900 active:bg-zinc-800"
+                                                        aria-label={`${item.quantity} ${item.item_name}, ${status.label}.${
+                                                            !isVoided && status.next ? ` Tap to ${status.next}.` : ''
+                                                        }`}
+                                                        className="flex min-h-16 w-full items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors hover:bg-zinc-900 active:bg-zinc-800 disabled:cursor-default disabled:opacity-60"
                                                     >
                                                         <span className="min-w-0 flex-1">
                                                             <span className="flex items-baseline gap-2">
@@ -428,7 +705,9 @@ export function KdsBoard({
                                                                 </span>
                                                                 <span
                                                                     className={`text-lg leading-snug font-semibold ${
-                                                                        isReady ? 'text-zinc-500 line-through' : 'text-zinc-100'
+                                                                        isVoided || isReady
+                                                                            ? 'text-zinc-500 line-through'
+                                                                            : 'text-zinc-100'
                                                                     }`}
                                                                 >
                                                                     {item.item_name}
@@ -461,20 +740,57 @@ export function KdsBoard({
                                         })}
                                     </ul>
 
-                                    {/* Bump the whole ticket */}
-                                    <button
-                                        type="button"
-                                        onClick={() => handleBumpReady(order.id)}
-                                        disabled={isActionPending || isAllReady}
-                                        className={`flex min-h-16 w-full items-center justify-center gap-2 rounded-xl px-4 text-lg font-bold transition-colors active:scale-[0.98] disabled:cursor-default ${
-                                            isAllReady
-                                                ? 'border border-emerald-700 bg-emerald-950/60 text-emerald-300'
-                                                : 'bg-emerald-700 text-white hover:bg-emerald-600 disabled:opacity-60'
-                                        }`}
-                                    >
-                                        <CheckCircle2 aria-hidden="true" className="size-6" />
-                                        <span>{isAllReady ? 'Order Ready for Pickup' : 'Bump Entire Order Ready'}</span>
-                                    </button>
+                                    {/* Ticket Action Footer: Hold / Wait + Order Ready for Pickup + Undo Ready */}
+                                    <div className="mt-auto flex flex-col gap-2">
+                                        {isOrderReady ? (
+                                            <div className="flex items-center gap-2">
+                                                <div className="flex min-h-14 flex-1 items-center justify-center gap-2 rounded-xl border border-emerald-700 bg-emerald-950/60 px-3 text-base font-bold text-emerald-300">
+                                                    <CheckCircle2 aria-hidden="true" className="size-5 shrink-0" />
+                                                    <span>Ready for Pickup</span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleUndoReady(order.id)}
+                                                    disabled={isActionPending}
+                                                    className="inline-flex min-h-14 shrink-0 items-center justify-center gap-2 rounded-xl border border-amber-400/70 bg-amber-950/60 px-4 text-base font-bold text-amber-100 transition-colors hover:bg-amber-900/70 disabled:opacity-60"
+                                                >
+                                                    <RotateCcw aria-hidden="true" className="size-5" />
+                                                    <span>Undo Ready</span>
+                                                </button>
+                                            </div>
+                                        ) : isOnHold ? (
+                                            <button
+                                                type="button"
+                                                onClick={() => handleResumeOrder(order.id)}
+                                                disabled={isActionPending}
+                                                className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 text-xl font-extrabold text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] disabled:opacity-60"
+                                            >
+                                                <PlayCircle aria-hidden="true" className="size-6" />
+                                                <span>Resume Cooking</span>
+                                            </button>
+                                        ) : (
+                                            <div className="flex flex-col gap-2 min-[420px]:flex-row min-[420px]:items-center">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleHoldOrder(order.id)}
+                                                    disabled={isActionPending}
+                                                    className="inline-flex min-h-16 items-center justify-center gap-2 rounded-xl border-2 border-amber-400/70 min-[420px]:shrink-0 bg-amber-950/60 px-5 text-lg font-bold text-amber-100 transition-colors hover:bg-amber-900/70 active:scale-[0.98] disabled:opacity-60"
+                                                >
+                                                    <PauseCircle aria-hidden="true" className="size-6" />
+                                                    <span>Hold / Wait</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleBumpReady(order)}
+                                                    disabled={isActionPending}
+                                                    className="flex min-h-16 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-3 text-lg font-bold text-white transition-colors hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-60"
+                                                >
+                                                    <CheckCircle2 aria-hidden="true" className="size-6 shrink-0" />
+                                                    <span className="min-[420px]:truncate">Order Ready for Pickup</span>
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
                                 </li>
                             );
                         })}
