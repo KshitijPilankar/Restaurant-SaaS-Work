@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useTransition, useMemo } from 'react';
+import React, { useEffect, useMemo, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -15,23 +15,21 @@ import {
     Search,
     Plus,
     Trash2,
-    DollarSign,
-    TrendingUp,
     Receipt,
-    ShoppingBag,
-    Star,
     AlertCircle,
     CheckCircle2,
     Printer,
-    Edit2,
+    Pencil,
     Wifi,
-    Smartphone,
     Globe,
-    Layers,
     ChefHat,
     MessageSquare,
-    Eye,
     EyeOff,
+    Eye,
+    Star,
+    X,
+    KeyRound,
+    Smartphone,
 } from 'lucide-react';
 import {
     Restaurant,
@@ -43,6 +41,7 @@ import {
     Order,
     Review,
     SpiceLevel,
+    StaffRole,
 } from '@/types/database';
 import {
     toggleMenuItemAvailability,
@@ -54,6 +53,15 @@ import {
     CreateMenuItemInput,
     UpdateRestaurantSettingsInput,
 } from '@/app/admin/[slug]/actions';
+import { getBrandCssVars, getReadableForeground, sanitizeBrandColor } from '@/lib/brand';
+
+export interface OwnerStaffPin {
+    id: string;
+    name: string;
+    role: StaffRole;
+    pin: string;
+    active: boolean;
+}
 
 interface OwnerAdminDashboardProps {
     restaurant: Restaurant;
@@ -65,9 +73,58 @@ interface OwnerAdminDashboardProps {
     orders: Order[];
     reviews: Review[];
     adminName: string;
+    staff?: OwnerStaffPin[];
 }
 
 type TabType = 'overview' | 'menu' | 'qrs' | 'settings';
+
+const TABS: { id: TabType; label: string; icon: typeof LayoutDashboard }[] = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'menu', label: 'Menu Manager', icon: UtensilsCrossed },
+    { id: 'qrs', label: 'Tables & QRs', icon: QrCode },
+    { id: 'settings', label: 'Staff PINs & Settings', icon: Settings },
+];
+
+const FOCUS =
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-900';
+const LABEL = 'block text-sm font-medium text-zinc-800 mb-1.5';
+const INPUT = `min-h-11 w-full bg-white border border-zinc-300 rounded-lg px-3.5 py-2 text-sm text-zinc-900 placeholder:text-zinc-500 hover:border-zinc-400 ${FOCUS}`;
+
+const ROLE_META: Record<StaffRole, { label: string; where: string; path: (slug: string) => string }> = {
+    OWNER: { label: 'Owner', where: 'Owner Admin (this portal)', path: (slug) => `/admin/${slug}` },
+    WAITER: { label: 'Waiter', where: 'Floor Map and approval queue', path: (slug) => `/staff/${slug}/floor` },
+    KITCHEN: { label: 'Kitchen', where: 'Kitchen Display (KDS)', path: (slug) => `/staff/${slug}/kds` },
+};
+const ROLE_ORDER: StaffRole[] = ['OWNER', 'WAITER', 'KITCHEN'];
+
+function DietMark({ isVeg }: { isVeg: boolean }) {
+    return (
+        <span
+            role="img"
+            aria-label={isVeg ? 'Vegetarian' : 'Non-vegetarian'}
+            title={isVeg ? 'Vegetarian' : 'Non-vegetarian'}
+            className={`inline-flex size-4 shrink-0 items-center justify-center rounded-[3px] border-2 ${
+                isVeg ? 'border-emerald-700' : 'border-red-700'
+            }`}
+        >
+            <span className={`size-2 rounded-full ${isVeg ? 'bg-emerald-700' : 'bg-red-700'}`} />
+        </span>
+    );
+}
+
+function Rating({ value }: { value: number }) {
+    return (
+        <span className="inline-flex items-center gap-0.5" role="img" aria-label={`${value} out of 5 stars`}>
+            {[1, 2, 3, 4, 5].map((n) => (
+                <Star
+                    key={n}
+                    className={`w-3.5 h-3.5 ${n <= value ? 'fill-amber-500 text-amber-500' : 'text-zinc-300'}`}
+                    aria-hidden="true"
+                />
+            ))}
+        </span>
+    );
+}
 
 export function OwnerAdminDashboard({
     restaurant,
@@ -79,12 +136,14 @@ export function OwnerAdminDashboard({
     orders,
     reviews,
     adminName,
+    staff = [],
 }: OwnerAdminDashboardProps) {
     const router = useRouter();
     const [activeTab, setActiveTab] = useState<TabType>('overview');
     const [menuItems, setMenuItems] = useState<MenuItem[]>(initialMenuItems);
     const [isPending, startTransition] = useTransition();
     const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+    const [showPins, setShowPins] = useState(true);
 
     // Copied feedback helper
     const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
@@ -152,6 +211,16 @@ export function OwnerAdminDashboard({
     const [newDishSpice, setNewDishSpice] = useState<SpiceLevel>('NONE');
     const [newDishAllergens, setNewDishAllergens] = useState('');
     const [newDishImageUrl, setNewDishImageUrl] = useState('');
+
+    // Close the dish modal with Escape
+    useEffect(() => {
+        if (!isAddDishModalOpen) return;
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setIsAddDishModalOpen(false);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [isAddDishModalOpen]);
 
     // -------------------------------------------------------------------------
     // SETTINGS FORM STATE
@@ -342,144 +411,160 @@ export function OwnerAdminDashboard({
     // Current origin for QR codes
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://dineos.app';
 
+    // Brand identity (saved color) and live settings preview (unsaved color)
+    const brandVars = getBrandCssVars(restaurant.primary_color) as React.CSSProperties;
+    const brandColor = sanitizeBrandColor(restaurant.primary_color);
+    const brandOn = getReadableForeground(brandColor);
+    const previewColor = sanitizeBrandColor(settingsForm.primaryColor);
+    const previewOn = getReadableForeground(previewColor);
+
+    const tabCounts: Partial<Record<TabType, number>> = { menu: menuItems.length, qrs: tables.length };
+
+    const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        const idx = TABS.findIndex((t) => t.id === activeTab);
+        const next = (idx + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length;
+        setActiveTab(TABS[next].id);
+        document.getElementById(`owner-tab-${TABS[next].id}`)?.focus();
+        e.preventDefault();
+    };
+
+    // Natural table order (T1, T2 ... T10) instead of text order (T1, T10, T2)
+    const sortedTables = useMemo(
+        () => [...tables].sort((a, b) => a.table_code.localeCompare(b.table_code, undefined, { numeric: true })),
+        [tables]
+    );
+
+    // Staff cards grouped by role so a missing role still shows a placeholder
+    const staffByRole = ROLE_ORDER.map((role) => ({
+        role,
+        users: staff.filter((s) => s.role === role),
+    }));
+
     return (
-        <div className="min-h-screen bg-background text-foreground selection:bg-brand selection:text-brand-foreground pb-20">
-            {/* Top Navigation Bar */}
-            <header className="sticky top-0 z-40 bg-background/80 backdrop-blur-xl border-b border-border print:hidden">
-                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-                    {/* Brand / Logo */}
-                    <div className="flex items-center gap-3">
+        <div
+            style={brandVars}
+            className="min-h-screen bg-background text-foreground selection:bg-brand selection:text-brand-foreground pb-20 print:bg-white print:pb-0"
+        >
+            {/* Brand accent edge */}
+            <div className="h-1 bg-brand print:hidden" aria-hidden="true" />
+
+            {/* Header */}
+            <header className="sticky top-0 z-40 bg-background/95 backdrop-blur border-b border-border print:hidden">
+                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-3 min-w-0">
                         <div
-                            className="w-10 h-10 rounded-2xl flex items-center justify-center font-black text-foreground text-lg shadow-md"
-                            style={{ backgroundColor: restaurant.primary_color || '#EA580C' }}
+                            className="w-11 h-11 rounded-lg flex items-center justify-center font-bold text-lg shrink-0 overflow-hidden"
+                            style={{ backgroundColor: brandColor, color: brandOn }}
                         >
-                            {restaurant.name.charAt(0)}
+                            {restaurant.logo_url ? (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img src={restaurant.logo_url} alt="" className="w-full h-full object-cover" />
+                            ) : (
+                                restaurant.name.charAt(0).toUpperCase()
+                            )}
                         </div>
-                        <div>
-                            <div className="flex items-center gap-2">
-                                <h1 className="font-extrabold text-base text-foreground tracking-tight leading-none">
-                                    {restaurant.name}
-                                </h1>
-                                <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200 uppercase">
-                                    Owner Portal
-                                </span>
-                            </div>
-                            <p className="text-xs text-muted-foreground font-mono mt-0.5">
-                                slug: /{restaurant.slug} • Logged in as {adminName}
+                        <div className="min-w-0">
+                            <h1 className="font-bold text-lg text-zinc-900 tracking-tight leading-tight truncate">
+                                {restaurant.name}
+                            </h1>
+                            <p className="text-xs text-zinc-600 truncate">
+                                Owner portal · <span className="font-mono">/{restaurant.slug}</span> · signed in as {adminName}
                             </p>
                         </div>
                     </div>
 
-                    {/* Quick Surface Links */}
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 shrink-0">
                         <a
                             href={`/r/${restaurant.slug}/t/T1`}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="min-h-11 hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-card hover:bg-muted text-xs font-semibold text-zinc-700 border border-border transition"
+                            className={`min-h-11 hidden md:inline-flex items-center gap-2 px-3.5 rounded-lg bg-white hover:bg-zinc-50 text-sm font-medium text-zinc-800 border border-zinc-300 transition ${FOCUS}`}
                         >
-                            <ExternalLink className="w-3.5 h-3.5 text-orange-700" />
-                            <span>Preview T1 Menu</span>
+                            <Smartphone className="w-4 h-4" aria-hidden="true" />
+                            <span>Preview menu</span>
                         </a>
 
                         <a
                             href={`/staff/${restaurant.slug}/floor`}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="min-h-11 hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-card hover:bg-muted text-xs font-semibold text-zinc-700 border border-border transition"
+                            className={`min-h-11 hidden md:inline-flex items-center gap-2 px-3.5 rounded-lg bg-white hover:bg-zinc-50 text-sm font-medium text-zinc-800 border border-zinc-300 transition ${FOCUS}`}
                         >
-                            <ChefHat className="w-3.5 h-3.5 text-emerald-700" />
-                            <span>Staff Floor Map</span>
+                            <ChefHat className="w-4 h-4" aria-hidden="true" />
+                            <span>Floor map</span>
                         </a>
 
                         <button
                             type="button"
                             onClick={handleLogout}
                             disabled={isPending}
-                            className="min-h-11 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-700 border border-red-200 transition cursor-pointer"
+                            className={`min-h-11 inline-flex items-center gap-2 px-3.5 rounded-lg bg-white hover:bg-zinc-50 text-sm font-medium text-zinc-800 border border-zinc-300 transition cursor-pointer disabled:opacity-60 ${FOCUS}`}
                         >
-                            <LogOut className="w-3.5 h-3.5" />
+                            <LogOut className="w-4 h-4" aria-hidden="true" />
                             <span>Lock</span>
                         </button>
                     </div>
                 </div>
 
-                {/* Subnav Tabs */}
-                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center gap-2 overflow-x-auto border-t border-border py-2 scrollbar-none">
-                    <button
-                        type="button"
-                        onClick={() => setActiveTab('overview')}
-                        className={`min-h-11 inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                            activeTab === 'overview'
-                                ? 'bg-muted text-foreground shadow-sm'
-                                : 'text-muted-foreground hover:text-foreground hover:bg-card'
-                        }`}
-                    >
-                        <LayoutDashboard className="w-4 h-4 text-orange-700" />
-                        <span>Overview & Revenue</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTab('menu')}
-                        className={`min-h-11 inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                            activeTab === 'menu'
-                                ? 'bg-muted text-foreground shadow-sm'
-                                : 'text-muted-foreground hover:text-foreground hover:bg-card'
-                        }`}
-                    >
-                        <UtensilsCrossed className="w-4 h-4 text-emerald-700" />
-                        <span>Menu & Live Stock</span>
-                        <span className="px-1.5 rounded-full text-xs bg-muted text-zinc-700">
-                            {menuItems.length}
-                        </span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTab('qrs')}
-                        className={`min-h-11 inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                            activeTab === 'qrs'
-                                ? 'bg-muted text-foreground shadow-sm'
-                                : 'text-muted-foreground hover:text-foreground hover:bg-card'
-                        }`}
-                    >
-                        <QrCode className="w-4 h-4 text-blue-700" />
-                        <span>QR Standees & Tables</span>
-                        <span className="px-1.5 rounded-full text-xs bg-muted text-zinc-700">
-                            {tables.length}
-                        </span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTab('settings')}
-                        className={`min-h-11 inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                            activeTab === 'settings'
-                                ? 'bg-muted text-foreground shadow-sm'
-                                : 'text-muted-foreground hover:text-foreground hover:bg-card'
-                        }`}
-                    >
-                        <Settings className="w-4 h-4 text-purple-700" />
-                        <span>Restaurant Settings</span>
-                    </button>
+                {/* Tab bar */}
+                <div
+                    role="tablist"
+                    aria-label="Owner admin sections"
+                    onKeyDown={handleTabKeyDown}
+                    className="max-w-7xl mx-auto px-2 sm:px-6 lg:px-8 flex items-stretch gap-1 overflow-x-auto scrollbar-none"
+                >
+                    {TABS.map((tab) => {
+                        const Icon = tab.icon;
+                        const selected = activeTab === tab.id;
+                        const count = tabCounts[tab.id];
+                        return (
+                            <button
+                                key={tab.id}
+                                id={`owner-tab-${tab.id}`}
+                                type="button"
+                                role="tab"
+                                aria-selected={selected}
+                                aria-controls={`owner-panel-${tab.id}`}
+                                tabIndex={selected ? 0 : -1}
+                                onClick={() => setActiveTab(tab.id)}
+                                className={`min-h-12 relative inline-flex items-center gap-2 px-3.5 sm:px-4 text-sm whitespace-nowrap transition cursor-pointer border-b-[3px] ${FOCUS} ${
+                                    selected
+                                        ? 'border-brand font-semibold text-zinc-900'
+                                        : 'border-transparent font-medium text-zinc-600 hover:text-zinc-900 hover:border-zinc-300'
+                                }`}
+                            >
+                                <Icon className="w-4 h-4" aria-hidden="true" />
+                                <span>{tab.label}</span>
+                                {count !== undefined && (
+                                    <span className="px-1.5 min-w-6 text-center rounded-md text-xs font-mono tabular-nums bg-zinc-100 text-zinc-700">
+                                        {count}
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
                 </div>
             </header>
 
             {/* Notification Toast */}
             {actionMessage && (
-                <div className="fixed top-20 right-4 z-50 animate-bounce print:hidden">
+                <div
+                    role="status"
+                    aria-live="polite"
+                    className="fixed bottom-4 inset-x-4 sm:inset-x-auto sm:right-6 sm:max-w-sm z-50 animate-slideUp print:hidden"
+                >
                     <div
-                        className={`px-4 py-3 rounded-2xl shadow-2xl border flex items-center gap-2 text-xs font-bold ${
+                        className={`px-4 py-3 rounded-lg shadow-lg border flex items-center gap-2.5 text-sm font-medium ${
                             actionMessage.type === 'success'
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                : 'bg-red-50 text-red-800 border-red-200'
+                                ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                                : 'bg-red-50 text-red-900 border-red-300'
                         }`}
                     >
                         {actionMessage.type === 'success' ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
                         ) : (
-                            <AlertCircle className="w-4 h-4 text-red-700 shrink-0" />
+                            <AlertCircle className="w-4 h-4 text-red-700 shrink-0" aria-hidden="true" />
                         )}
                         <span>{actionMessage.text}</span>
                     </div>
@@ -487,149 +572,129 @@ export function OwnerAdminDashboard({
             )}
 
             {/* Main Content Area */}
-            <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
+            <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 print:pt-0">
                 {/* -------------------------------------------------------------
-                    TAB 1: OVERVIEW & REVENUE
+                    TAB 1: OVERVIEW
                    ------------------------------------------------------------- */}
                 {activeTab === 'overview' && (
-                    <div className="space-y-6">
-                        {/* 4 KPI Cards */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                            {/* Today's Revenue */}
-                            <div className="p-5 rounded-3xl bg-card/80 border border-border backdrop-blur shadow-sm space-y-2">
-                                <div className="flex items-center justify-between text-muted-foreground text-xs font-semibold">
-                                    <span>Today&apos;s Revenue</span>
-                                    <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700">
-                                        <DollarSign className="w-4 h-4" />
-                                    </div>
-                                </div>
-                                <div className="text-3xl font-extrabold text-foreground tracking-tight font-mono">
+                    <div
+                        role="tabpanel"
+                        id="owner-panel-overview"
+                        aria-labelledby="owner-tab-overview"
+                        className="space-y-6"
+                    >
+                        <dl className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-border bg-card overflow-hidden divide-border divide-y lg:divide-y-0 lg:divide-x [&>*:nth-child(odd)]:max-lg:border-r [&>*:nth-child(odd)]:max-lg:border-border">
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Today&apos;s revenue</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900">
                                     ₹{todayRevenue.toLocaleString('en-IN')}
-                                </div>
-                                <p className="text-xs text-muted-foreground">
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">
                                     {todayPaidPayments.length} paid bills settled today
                                 </p>
                             </div>
-
-                            {/* All-Time Paid Revenue */}
-                            <div className="p-5 rounded-3xl bg-card/80 border border-border backdrop-blur shadow-sm space-y-2">
-                                <div className="flex items-center justify-between text-muted-foreground text-xs font-semibold">
-                                    <span>Total Settled Revenue</span>
-                                    <div className="w-8 h-8 rounded-xl bg-orange-50 border border-orange-200 flex items-center justify-center text-orange-700">
-                                        <TrendingUp className="w-4 h-4" />
-                                    </div>
-                                </div>
-                                <div className="text-3xl font-extrabold text-foreground tracking-tight font-mono">
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Total settled revenue</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900">
                                     ₹{totalRevenueAllTime.toLocaleString('en-IN')}
-                                </div>
-                                <p className="text-xs text-muted-foreground">
-                                    Across {allPaidPayments.length} all-time paid payments
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">
+                                    Across {allPaidPayments.length} paid payments
                                 </p>
                             </div>
-
-                            {/* Total Orders */}
-                            <div className="p-5 rounded-3xl bg-card/80 border border-border backdrop-blur shadow-sm space-y-2">
-                                <div className="flex items-center justify-between text-muted-foreground text-xs font-semibold">
-                                    <span>Total Orders</span>
-                                    <div className="w-8 h-8 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-700">
-                                        <ShoppingBag className="w-4 h-4" />
-                                    </div>
-                                </div>
-                                <div className="text-3xl font-extrabold text-foreground tracking-tight font-mono">
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Total orders</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900">
                                     {validOrdersCount}
-                                </div>
-                                <p className="text-xs text-muted-foreground">
-                                    Active / completed kitchen orders
-                                </p>
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">Active and completed kitchen orders</p>
                             </div>
-
-                            {/* Average Rating & Feedback */}
-                            <div className="p-5 rounded-3xl bg-card/80 border border-border backdrop-blur shadow-sm space-y-2">
-                                <div className="flex items-center justify-between text-muted-foreground text-xs font-semibold">
-                                    <span>Guest Satisfaction</span>
-                                    <div className="w-8 h-8 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-800">
-                                        <Star className="w-4 h-4 fill-amber-400" />
-                                    </div>
-                                </div>
-                                <div className="text-3xl font-extrabold text-foreground tracking-tight flex items-baseline gap-2">
-                                    <span>{averageRating ? `${averageRating} ★` : 'No ratings'}</span>
-                                    {reviews.length > 0 && (
-                                        <span className="text-xs text-muted-foreground font-normal">
-                                            ({reviews.length} reviews)
-                                        </span>
+                            <div className="px-4 py-4 lg:px-5">
+                                <dt className="text-xs font-medium text-zinc-600">Guest satisfaction</dt>
+                                <dd className="mt-1.5 text-2xl sm:text-3xl font-mono font-semibold tabular-nums text-zinc-900 flex items-center gap-1.5">
+                                    {averageRating ? (
+                                        <>
+                                            <span>{averageRating}</span>
+                                            <Star className="w-5 h-5 fill-amber-500 text-amber-500" aria-label="out of 5 stars" />
+                                        </>
+                                    ) : (
+                                        <span className="text-lg font-sans font-medium text-zinc-600">No ratings</span>
                                     )}
-                                </div>
-                                <p className="text-xs text-muted-foreground">
-                                    {privateFeedbackCount > 0 ? (
-                                        <span className="text-rose-700 font-semibold">
-                                            {privateFeedbackCount} private feedback items
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-600">
+                                    {reviews.length === 0 ? (
+                                        'Ratings appear after guests pay'
+                                    ) : privateFeedbackCount > 0 ? (
+                                        <span className="text-red-800 font-medium">
+                                            {privateFeedbackCount} private feedback {privateFeedbackCount === 1 ? 'item' : 'items'}
                                         </span>
                                     ) : (
-                                        '100% positive reviews'
+                                        `${reviews.length} ${reviews.length === 1 ? 'review' : 'reviews'}, all 4 stars or higher`
                                     )}
                                 </p>
                             </div>
-                        </div>
+                        </dl>
 
-                        {/* Two Columns: Recent Payments Ledger & Private Feedback Inbox */}
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                             {/* Payments Ledger */}
-                            <div className="p-6 rounded-3xl bg-card/80 border border-border backdrop-blur space-y-4">
-                                <div className="flex items-center justify-between">
+                            <section className="p-5 rounded-xl bg-card border border-border space-y-4" aria-labelledby="ledger-heading">
+                                <div className="flex items-center justify-between gap-2">
                                     <div className="flex items-center gap-2">
-                                        <Receipt className="w-5 h-5 text-emerald-700" />
-                                        <h2 className="font-bold text-base text-foreground">Recent Payments Ledger</h2>
+                                        <Receipt className="w-4 h-4 text-zinc-700" aria-hidden="true" />
+                                        <h2 id="ledger-heading" className="font-semibold text-base text-zinc-900">
+                                            Recent payments
+                                        </h2>
                                     </div>
-                                    <span className="text-xs text-muted-foreground font-mono">
+                                    <span className="text-xs text-zinc-600 font-mono tabular-nums">
                                         {payments.length} transactions
                                     </span>
                                 </div>
 
                                 {payments.length === 0 ? (
-                                    <div className="p-8 text-center border border-dashed border-border rounded-2xl text-muted-foreground text-xs">
-                                        No payment transactions recorded yet. Payments will populate automatically as diners settle bills.
+                                    <div className="p-8 text-center border border-dashed border-zinc-300 rounded-lg text-zinc-600 text-sm">
+                                        No payments yet. They appear here as diners settle their bills.
                                     </div>
                                 ) : (
                                     <div className="overflow-x-auto">
-                                        <table className="w-full text-left text-xs">
+                                        <table className="w-full text-left text-sm">
                                             <thead>
-                                                <tr className="border-b border-border text-muted-foreground uppercase text-xs tracking-wider">
-                                                    <th className="py-2.5">Time</th>
-                                                    <th className="py-2.5">Guest / Table</th>
-                                                    <th className="py-2.5">Method</th>
-                                                    <th className="py-2.5">Status</th>
-                                                    <th className="py-2.5 text-right">Amount</th>
+                                                <tr className="border-b border-border text-zinc-600 text-xs">
+                                                    <th scope="col" className="py-2 font-medium">Time</th>
+                                                    <th scope="col" className="py-2 font-medium">Guest</th>
+                                                    <th scope="col" className="py-2 font-medium">Method</th>
+                                                    <th scope="col" className="py-2 font-medium">Status</th>
+                                                    <th scope="col" className="py-2 font-medium text-right">Amount</th>
                                                 </tr>
                                             </thead>
-                                            <tbody className="divide-y divide-border font-mono">
+                                            <tbody className="divide-y divide-border">
                                                 {payments.slice(0, 10).map((p) => (
-                                                    <tr key={p.id} className="hover:bg-muted/30 transition">
-                                                        <td className="py-3 text-muted-foreground">
+                                                    <tr key={p.id} className="hover:bg-zinc-50 transition">
+                                                        <td className="py-3 pr-3 font-mono tabular-nums text-zinc-600 whitespace-nowrap">
                                                             {new Date(p.created_at).toLocaleTimeString('en-IN', {
                                                                 hour: '2-digit',
                                                                 minute: '2-digit',
                                                             })}
                                                         </td>
-                                                        <td className="py-3 font-sans font-medium text-foreground">
+                                                        <td className="py-3 pr-3 font-medium text-zinc-900">
                                                             {p.paid_by_name || 'Guest'}
                                                         </td>
-                                                        <td className="py-3">
-                                                            <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-muted text-zinc-700">
+                                                        <td className="py-3 pr-3">
+                                                            <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-zinc-100 text-zinc-700">
                                                                 {p.method}
                                                             </span>
                                                         </td>
-                                                        <td className="py-3 font-sans">
+                                                        <td className="py-3 pr-3">
                                                             <span
-                                                                className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                                                className={`px-2 py-0.5 rounded-md text-xs font-semibold ${
                                                                     p.status === 'PAID'
-                                                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                                                        : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                                                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                                                        : 'bg-amber-50 text-amber-900 border border-amber-200'
                                                                 }`}
                                                             >
                                                                 {p.status}
                                                             </span>
                                                         </td>
-                                                        <td className="py-3 text-right font-bold text-foreground">
+                                                        <td className="py-3 text-right font-mono tabular-nums font-semibold text-zinc-900 whitespace-nowrap">
                                                             ₹{Number(p.total_amount).toLocaleString('en-IN')}
                                                         </td>
                                                     </tr>
@@ -638,51 +703,46 @@ export function OwnerAdminDashboard({
                                         </table>
                                     </div>
                                 )}
-                            </div>
+                            </section>
 
                             {/* Private Feedback & Google Review Funnel Inbox */}
-                            <div className="p-6 rounded-3xl bg-card/80 border border-border backdrop-blur space-y-4">
-                                <div className="flex items-center justify-between">
+                            <section className="p-5 rounded-xl bg-card border border-border space-y-4" aria-labelledby="feedback-heading">
+                                <div className="flex items-center justify-between gap-2">
                                     <div className="flex items-center gap-2">
-                                        <MessageSquare className="w-5 h-5 text-amber-800" />
-                                        <h2 className="font-bold text-base text-foreground">Guest Feedback & Reviews</h2>
+                                        <MessageSquare className="w-4 h-4 text-zinc-700" aria-hidden="true" />
+                                        <h2 id="feedback-heading" className="font-semibold text-base text-zinc-900">
+                                            Guest feedback and reviews
+                                        </h2>
                                     </div>
-                                    <span className="text-xs text-muted-foreground font-mono">
+                                    <span className="text-xs text-zinc-600 font-mono tabular-nums">
                                         {reviews.length} entries
                                     </span>
                                 </div>
 
                                 {reviews.length === 0 ? (
-                                    <div className="p-8 text-center border border-dashed border-border rounded-2xl text-muted-foreground text-xs">
-                                        No reviews submitted yet. When guests rate 4–5★ they are redirected to Google Reviews; 1–3★ ratings appear privately here for your review.
+                                    <div className="p-8 text-center border border-dashed border-zinc-300 rounded-lg text-zinc-600 text-sm">
+                                        No reviews yet. Guests who rate 4 or 5 stars go to Google Reviews; 1 to 3 star ratings land here privately.
                                     </div>
                                 ) : (
-                                    <div className="space-y-3 max-h-[440px] overflow-y-auto pr-1">
+                                    <ul className="space-y-3 max-h-[440px] overflow-y-auto pr-1">
                                         {reviews.map((rev) => {
                                             const isNegative = rev.rating <= 3;
                                             return (
-                                                <div
+                                                <li
                                                     key={rev.id}
-                                                    className={`p-4 rounded-2xl border transition ${
-                                                        isNegative
-                                                            ? 'bg-rose-50 border-rose-200 text-rose-800'
-                                                            : 'bg-muted/40 border-border text-zinc-700'
+                                                    className={`p-4 rounded-lg border ${
+                                                        isNegative ? 'bg-red-50 border-red-200' : 'bg-zinc-50 border-border'
                                                     }`}
                                                 >
                                                     <div className="flex items-start justify-between gap-2">
                                                         <div>
                                                             <div className="flex items-center gap-2">
-                                                                <span className="font-bold text-foreground text-xs">
-                                                                    {rev.guest_name || 'Anonymous Guest'}
+                                                                <span className="font-semibold text-zinc-900 text-sm">
+                                                                    {rev.guest_name || 'Anonymous guest'}
                                                                 </span>
-                                                                <span className="text-amber-800 text-xs tracking-wider">
-                                                                    {'★'.repeat(rev.rating)}
-                                                                    <span className="text-muted-foreground">
-                                                                        {'★'.repeat(5 - rev.rating)}
-                                                                    </span>
-                                                                </span>
+                                                                <Rating value={rev.rating} />
                                                             </div>
-                                                            <span className="text-xs text-muted-foreground">
+                                                            <span className="text-xs text-zinc-600">
                                                                 {new Date(rev.created_at).toLocaleDateString('en-IN', {
                                                                     day: 'numeric',
                                                                     month: 'short',
@@ -694,121 +754,119 @@ export function OwnerAdminDashboard({
                                                         </div>
 
                                                         {rev.redirected_to_google ? (
-                                                            <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200 inline-flex items-center gap-1">
-                                                                <Globe className="w-3 h-3" />
-                                                                <span>Google Redirected</span>
+                                                            <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 inline-flex items-center gap-1 shrink-0">
+                                                                <Globe className="w-3 h-3" aria-hidden="true" />
+                                                                <span>Sent to Google</span>
                                                             </span>
                                                         ) : (
-                                                            <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 inline-flex items-center gap-1">
-                                                                <AlertCircle className="w-3 h-3" />
-                                                                <span>Private Feedback</span>
+                                                            <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-red-100 text-red-800 border border-red-200 inline-flex items-center gap-1 shrink-0">
+                                                                <AlertCircle className="w-3 h-3" aria-hidden="true" />
+                                                                <span>Private</span>
                                                             </span>
                                                         )}
                                                     </div>
 
                                                     {rev.comment ? (
-                                                        <p className="mt-2 text-xs italic text-foreground bg-background/40 p-2.5 rounded-xl border border-border">
+                                                        <p className="mt-2 text-sm text-zinc-800">
                                                             &ldquo;{rev.comment}&rdquo;
                                                         </p>
                                                     ) : (
-                                                        <p className="mt-1 text-xs text-muted-foreground">
-                                                            No written comment provided.
+                                                        <p className="mt-1.5 text-xs text-zinc-600">
+                                                            No written comment.
                                                         </p>
                                                     )}
-                                                </div>
+                                                </li>
                                             );
                                         })}
-                                    </div>
+                                    </ul>
                                 )}
-                            </div>
+                            </section>
                         </div>
                     </div>
                 )}
 
                 {/* -------------------------------------------------------------
-                    TAB 2: MENU & LIVE STOCK AVAILABILITY
+                    TAB 2: MENU MANAGER
                    ------------------------------------------------------------- */}
                 {activeTab === 'menu' && (
-                    <div className="space-y-6">
-                        {/* Header Actions */}
-                        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                    <div
+                        role="tabpanel"
+                        id="owner-panel-menu"
+                        aria-labelledby="owner-tab-menu"
+                        className="space-y-5"
+                    >
+                        <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-3">
                             <div>
-                                <h2 className="text-xl font-bold text-foreground tracking-tight">
-                                    Menu & 86&apos;d Stock Manager
-                                </h2>
-                                <p className="text-xs text-muted-foreground">
-                                    1-tap toggle dishes in/out of stock or update pricing in real-time.
+                                <h2 className="text-xl font-bold text-zinc-900 tracking-tight">Menu Manager</h2>
+                                <p className="text-sm text-zinc-600 mt-0.5">
+                                    Flip a dish out of stock in one tap, or tap a price to change it. Guests see changes live.
                                 </p>
                             </div>
 
                             <button
                                 type="button"
                                 onClick={() => setIsAddDishModalOpen(true)}
-                                className="min-h-11 inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-brand hover:bg-brand text-brand-foreground font-bold text-xs transition shadow-lg shadow-black/10 cursor-pointer"
+                                className={`min-h-11 inline-flex items-center gap-2 px-5 rounded-lg bg-brand hover:opacity-90 text-brand-foreground font-semibold text-sm transition cursor-pointer ${FOCUS}`}
                             >
-                                <Plus className="w-4 h-4" />
-                                <span>Add New Dish</span>
+                                <Plus className="w-4 h-4" aria-hidden="true" />
+                                <span>Add dish</span>
                             </button>
                         </div>
 
                         {/* Search & Filters */}
-                        <div className="p-4 rounded-3xl bg-card/80 border border-border space-y-3">
+                        <div className="space-y-3">
                             <div className="flex flex-col sm:flex-row gap-3">
-                                {/* Search Bar */}
                                 <div className="relative flex-1">
-                                    <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                                    <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500" aria-hidden="true" />
                                     <input
-                                        type="text"
-                                        placeholder="Search dish by name or description..." aria-label="Search dish by name or description"
+                                        type="search"
+                                        placeholder="Search dishes by name or description"
+                                        aria-label="Search dish by name or description"
                                         value={searchQuery}
                                         onChange={(e) => setSearchQuery(e.target.value)}
-                                        className="min-h-11 w-full bg-background border border-border rounded-2xl pl-10 pr-4 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-brand"
+                                        className={`${INPUT} pl-10`}
                                     />
                                 </div>
 
-                                {/* Veg Toggle */}
                                 <button
                                     type="button"
                                     onClick={() => setVegOnlyFilter(!vegOnlyFilter)}
-                                    className={`min-h-11 px-3 py-2 rounded-2xl text-xs font-bold border transition flex items-center gap-1.5 cursor-pointer ${
+                                    aria-pressed={vegOnlyFilter}
+                                    className={`min-h-11 px-4 rounded-lg text-sm font-medium border transition inline-flex items-center justify-center gap-2 cursor-pointer ${FOCUS} ${
                                         vegOnlyFilter
-                                            ? 'bg-emerald-50 border-emerald-600 text-emerald-700'
-                                            : 'bg-background border-border text-muted-foreground hover:text-foreground'
+                                            ? 'bg-emerald-50 border-emerald-700 text-emerald-900'
+                                            : 'bg-white border-zinc-300 text-zinc-700 hover:border-zinc-400'
                                     }`}
                                 >
-                                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-                                    <span>Pure Veg Only</span>
+                                    <DietMark isVeg />
+                                    <span>Pure veg only</span>
                                 </button>
                             </div>
 
                             {/* Category Filter Pills */}
-                            <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
-                                <button
-                                    type="button"
-                                    onClick={() => setSelectedCategoryFilter('ALL')}
-                                    className={`min-h-11 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-                                        selectedCategoryFilter === 'ALL'
-                                            ? 'bg-brand text-brand-foreground shadow-sm'
-                                            : 'bg-background text-muted-foreground hover:text-brand-foreground border border-border'
-                                    }`}
-                                >
-                                    All Dishes ({menuItems.length})
-                                </button>
-
-                                {categories.map((cat) => {
-                                    const count = menuItems.filter((i) => i.category_id === cat.id).length;
+                            <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none" role="group" aria-label="Filter by category">
+                                {[{ id: 'ALL', name: 'All dishes', count: menuItems.length }, ...categories.map((cat) => ({
+                                    id: cat.id,
+                                    name: cat.name,
+                                    count: menuItems.filter((i) => i.category_id === cat.id).length,
+                                }))].map((pill) => {
+                                    const selected = selectedCategoryFilter === pill.id;
                                     return (
                                         <button
-                                            key={cat.id}
+                                            key={pill.id}
                                             type="button"
-                                            onClick={() => setSelectedCategoryFilter(cat.id)}
-                                            className={`min-h-11 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-                                                selectedCategoryFilter === cat.id
-                                                    ? 'bg-brand text-brand-foreground shadow-sm'
-                                                    : 'bg-background text-muted-foreground hover:text-brand-foreground border border-border'
+                                            aria-pressed={selected}
+                                            onClick={() => setSelectedCategoryFilter(pill.id)}
+                                            className={`min-h-11 px-4 rounded-full text-sm whitespace-nowrap transition cursor-pointer border inline-flex items-center gap-2 ${FOCUS} ${
+                                                selected
+                                                    ? 'bg-zinc-900 border-zinc-900 text-white font-semibold'
+                                                    : 'bg-white border-zinc-300 text-zinc-700 font-medium hover:border-zinc-500'
                                             }`}
                                         >
-                                            {cat.name} ({count})
+                                            <span>{pill.name}</span>
+                                            <span className={`font-mono tabular-nums text-xs ${selected ? 'text-zinc-300' : 'text-zinc-500'}`}>
+                                                {pill.count}
+                                            </span>
                                         </button>
                                     );
                                 })}
@@ -817,351 +875,394 @@ export function OwnerAdminDashboard({
 
                         {/* Dish List */}
                         {filteredMenuItems.length === 0 ? (
-                            <div className="p-12 text-center border border-dashed border-border rounded-3xl text-muted-foreground text-xs space-y-2">
-                                <p className="font-semibold text-zinc-700">No menu items match your filter.</p>
-                                <p>Try clearing search queries or switch to another category.</p>
+                            <div className="p-12 text-center border border-dashed border-zinc-300 rounded-xl text-zinc-600 text-sm space-y-1.5">
+                                <p className="font-semibold text-zinc-800">No dishes match your filter.</p>
+                                <p>Clear the search or pick another category.</p>
                             </div>
                         ) : (
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <ul className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                                 {filteredMenuItems.map((item) => {
                                     const cat = categories.find((c) => c.id === item.category_id);
                                     const station = stations.find((s) => s.id === item.station_id);
                                     const isEditingPrice = editingPriceId === item.id;
 
                                     return (
-                                        <div
+                                        <li
                                             key={item.id}
-                                            className={`p-4 rounded-3xl border transition flex flex-col justify-between gap-3 ${
-                                                item.is_available
-                                                    ? 'bg-card/90 border-border'
-                                                    : 'bg-background border-rose-200 opacity-75'
+                                            className={`p-4 rounded-xl border flex flex-col gap-3 transition ${
+                                                item.is_available ? 'bg-card border-border' : 'bg-zinc-50 border-zinc-300'
                                             }`}
                                         >
-                                            <div className="flex items-start justify-between gap-3">
-                                                {/* Details */}
-                                                <div className="space-y-1">
-                                                    <div className="flex items-center gap-2">
-                                                        <span
-                                                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                                                item.is_veg ? 'bg-emerald-500' : 'bg-red-500'
-                                                            }`}
-                                                            title={item.is_veg ? 'Vegetarian' : 'Non-Vegetarian'}
+                                            <div className="flex items-start gap-3">
+                                                <div className="w-16 h-16 rounded-lg bg-zinc-100 border border-border overflow-hidden shrink-0 flex items-center justify-center">
+                                                    {item.image_url ? (
+                                                        // eslint-disable-next-line @next/next/no-img-element
+                                                        <img
+                                                            src={item.image_url}
+                                                            alt=""
+                                                            loading="lazy"
+                                                            className={`w-full h-full object-cover ${item.is_available ? '' : 'grayscale opacity-60'}`}
                                                         />
-                                                        <h3 className="font-bold text-sm text-foreground">
+                                                    ) : (
+                                                        <UtensilsCrossed className="w-5 h-5 text-zinc-400" aria-hidden="true" />
+                                                    )}
+                                                </div>
+
+                                                <div className="min-w-0 flex-1 space-y-1">
+                                                    <div className="flex items-center gap-2">
+                                                        <DietMark isVeg={item.is_veg} />
+                                                        <h3
+                                                            className={`font-semibold text-sm leading-snug ${
+                                                                item.is_available ? 'text-zinc-900' : 'text-zinc-600'
+                                                            }`}
+                                                        >
                                                             {item.name}
                                                         </h3>
                                                     </div>
 
                                                     {item.description && (
-                                                        <p className="text-xs text-muted-foreground line-clamp-2">
-                                                            {item.description}
-                                                        </p>
+                                                        <p className="text-xs text-zinc-600 line-clamp-2">{item.description}</p>
                                                     )}
 
-                                                    <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
+                                                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
                                                         {cat && (
-                                                            <span className="px-2 py-0.5 rounded-md bg-muted text-zinc-700">
+                                                            <span className="px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-700">
                                                                 {cat.name}
                                                             </span>
                                                         )}
                                                         {station && (
-                                                            <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-900/40">
+                                                            <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 border border-blue-200">
                                                                 {station.name}
                                                             </span>
                                                         )}
                                                         {item.spice !== 'NONE' && (
-                                                            <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-900/40">
-                                                                {item.spice}
+                                                            <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200">
+                                                                {item.spice.charAt(0) + item.spice.slice(1).toLowerCase()}
                                                             </span>
                                                         )}
                                                     </div>
                                                 </div>
-
-                                                {/* Stock Status Badge */}
-                                                <div>
-                                                    <span
-                                                        className={`px-2.5 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1 ${
-                                                            item.is_available
-                                                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                                                : 'bg-rose-50 text-rose-700 border border-rose-200'
-                                                        }`}
-                                                    >
-                                                        {item.is_available ? (
-                                                            <>
-                                                                <Check className="w-3 h-3" />
-                                                                <span>In Stock</span>
-                                                            </>
-                                                        ) : (
-                                                            <>
-                                                                <EyeOff className="w-3 h-3" />
-                                                                <span>Sold Out</span>
-                                                            </>
-                                                        )}
-                                                    </span>
-                                                </div>
                                             </div>
 
-                                            {/* Bottom Controls: Inline Price + Stock Toggle + Delete */}
-                                            <div className="pt-3 border-t border-border flex items-center justify-between gap-2">
-                                                {/* Inline Price Editor */}
-                                                <div className="flex items-center gap-1.5">
-                                                    {isEditingPrice ? (
-                                                        <div className="flex items-center gap-1">
-                                                            <span className="text-muted-foreground text-xs font-mono">₹</span>
-                                                            <input
-                                                                type="number"
-                                                                value={tempPrice}
-                                                                onChange={(e) => setTempPrice(e.target.value)}
-                                                                className="min-h-11 w-20 bg-background border border-brand/50 rounded-lg px-2 py-1 text-xs text-foreground font-mono focus:outline-none"
-                                                                autoFocus
-                                                            />
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => handleSavePrice(item)}
-                                                                className="min-h-11 p-1 rounded-lg bg-brand text-brand-foreground hover:bg-brand transition"
-                                                            >
-                                                                <Check className="w-3.5 h-3.5" />
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => setEditingPriceId(null)}
-                                                                className="min-h-11 p-1 rounded-lg bg-muted text-muted-foreground hover:text-foreground transition"
-                                                            >
-                                                                ✕
-                                                            </button>
-                                                        </div>
-                                                    ) : (
+                                            {/* Bottom controls: price, availability switch, delete */}
+                                            <div className="pt-3 border-t border-border flex flex-wrap items-center justify-between gap-2">
+                                                {isEditingPrice ? (
+                                                    <div className="flex items-center gap-1">
+                                                        <span className="text-zinc-600 text-sm font-mono">₹</span>
+                                                        <input
+                                                            type="number"
+                                                            value={tempPrice}
+                                                            onChange={(e) => setTempPrice(e.target.value)}
+                                                            onKeyDown={(e) => {
+                                                                if (e.key === 'Enter') {
+                                                                    e.preventDefault();
+                                                                    handleSavePrice(item);
+                                                                } else if (e.key === 'Escape') {
+                                                                    setEditingPriceId(null);
+                                                                }
+                                                            }}
+                                                            aria-label={`New price for ${item.name}`}
+                                                            className={`min-h-11 w-24 bg-white border border-zinc-400 rounded-lg px-2.5 text-sm text-zinc-900 font-mono tabular-nums ${FOCUS}`}
+                                                            autoFocus
+                                                        />
                                                         <button
                                                             type="button"
-                                                            onClick={() => {
-                                                                setEditingPriceId(item.id);
-                                                                setTempPrice(String(item.base_price));
-                                                            }}
-                                                            className="min-w-11 min-h-11 flex items-center gap-1 px-2.5 py-1 rounded-xl bg-muted/80 hover:bg-muted text-xs font-mono font-bold text-foreground transition cursor-pointer group"
-                                                            title="Click to edit price" aria-label="Click to edit price"
+                                                            onClick={() => handleSavePrice(item)}
+                                                            aria-label="Save price"
+                                                            className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg bg-brand text-brand-foreground hover:opacity-90 transition cursor-pointer ${FOCUS}`}
                                                         >
-                                                            <span>₹{item.base_price}</span>
-                                                            <Edit2 className="w-3 h-3 text-muted-foreground group-hover:text-orange-700" />
+                                                            <Check className="w-4 h-4" aria-hidden="true" />
                                                         </button>
-                                                    )}
-                                                </div>
-
-                                                {/* Stock Toggle & Delete */}
-                                                <div className="flex items-center gap-2">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setEditingPriceId(null)}
+                                                            aria-label="Cancel price edit"
+                                                            className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg bg-zinc-100 text-zinc-700 hover:bg-zinc-200 transition cursor-pointer ${FOCUS}`}
+                                                        >
+                                                            <X className="w-4 h-4" aria-hidden="true" />
+                                                        </button>
+                                                    </div>
+                                                ) : (
                                                     <button
                                                         type="button"
+                                                        onClick={() => {
+                                                            setEditingPriceId(item.id);
+                                                            setTempPrice(String(item.base_price));
+                                                        }}
+                                                        className={`min-h-11 inline-flex items-center gap-2 px-3 rounded-lg hover:bg-zinc-100 text-base font-mono tabular-nums font-semibold text-zinc-900 transition cursor-pointer ${FOCUS}`}
+                                                        title="Edit price"
+                                                        aria-label={`Edit price for ${item.name}, currently ₹${item.base_price}`}
+                                                    >
+                                                        <span>₹{Number(item.base_price).toLocaleString('en-IN')}</span>
+                                                        <Pencil className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
+                                                    </button>
+                                                )}
+
+                                                <div className="flex items-center gap-1.5 ml-auto">
+                                                    <button
+                                                        type="button"
+                                                        role="switch"
+                                                        aria-checked={item.is_available}
+                                                        aria-label={`${item.name} availability`}
                                                         disabled={isPending}
                                                         onClick={() => handleToggleStock(item)}
-                                                        className={`min-h-11 px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
-                                                            item.is_available
-                                                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200'
-                                                                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
-                                                        }`}
+                                                        className={`min-h-11 inline-flex items-center gap-2.5 pl-2 pr-3 rounded-lg hover:bg-zinc-100 transition cursor-pointer disabled:opacity-60 ${FOCUS}`}
                                                     >
-                                                        {item.is_available ? 'Mark 86 / Out' : 'Restore Stock'}
+                                                        <span
+                                                            className={`relative inline-block w-10 h-6 rounded-full transition-colors ${
+                                                                item.is_available ? 'bg-emerald-700' : 'bg-zinc-400'
+                                                            }`}
+                                                            aria-hidden="true"
+                                                        >
+                                                            <span
+                                                                className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow transition-transform ${
+                                                                    item.is_available ? 'translate-x-4' : 'translate-x-0'
+                                                                }`}
+                                                            />
+                                                        </span>
+                                                        <span
+                                                            className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                                                                item.is_available ? 'text-emerald-800' : 'text-zinc-700'
+                                                            }`}
+                                                        >
+                                                            {item.is_available ? (
+                                                                'In stock'
+                                                            ) : (
+                                                                <>
+                                                                    <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                                                                    Sold out
+                                                                </>
+                                                            )}
+                                                        </span>
                                                     </button>
 
                                                     <button
                                                         type="button"
                                                         disabled={isPending}
                                                         onClick={() => handleDeleteDish(item)}
-                                                        className="min-w-11 min-h-11 p-2 rounded-xl bg-background hover:bg-red-50 text-muted-foreground hover:text-red-700 border border-border transition cursor-pointer"
-                                                        title="Delete Dish" aria-label="Delete Dish"
+                                                        className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg text-zinc-500 hover:text-red-700 hover:bg-red-50 transition cursor-pointer disabled:opacity-60 ${FOCUS}`}
+                                                        title="Delete dish"
+                                                        aria-label={`Delete ${item.name}`}
                                                     >
-                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                        <Trash2 className="w-4 h-4" aria-hidden="true" />
                                                     </button>
                                                 </div>
                                             </div>
-                                        </div>
+                                        </li>
                                     );
                                 })}
-                            </div>
+                            </ul>
                         )}
 
                         {/* Add Dish Modal */}
                         {isAddDishModalOpen && (
-                            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-                                <div className="bg-card border border-border rounded-3xl p-6 w-full max-w-lg shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-                                    <div className="flex items-center justify-between border-b border-border pb-3">
-                                        <h3 className="font-bold text-base text-foreground">Add New Menu Dish</h3>
+                            <div
+                                role="dialog"
+                                aria-modal="true"
+                                aria-labelledby="add-dish-title"
+                                className="fixed inset-0 z-50 bg-zinc-900/50 flex items-end sm:items-center justify-center sm:p-4 animate-fadeIn"
+                                onClick={(e) => {
+                                    if (e.target === e.currentTarget) setIsAddDishModalOpen(false);
+                                }}
+                            >
+                                <div className="bg-card border border-border rounded-t-2xl sm:rounded-2xl w-full max-w-lg shadow-2xl max-h-[92vh] flex flex-col">
+                                    <div className="flex items-center justify-between px-5 py-4 border-b border-border shrink-0">
+                                        <div>
+                                            <h3 id="add-dish-title" className="font-bold text-lg text-zinc-900">
+                                                Add a dish
+                                            </h3>
+                                            <p className="text-xs text-zinc-600">It goes live on the guest menu as soon as you save.</p>
+                                        </div>
                                         <button
                                             type="button"
                                             onClick={() => setIsAddDishModalOpen(false)}
-                                            className="min-h-11 text-muted-foreground hover:text-foreground p-1"
+                                            aria-label="Close"
+                                            className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 cursor-pointer ${FOCUS}`}
                                         >
-                                            ✕
+                                            <X className="w-5 h-5" aria-hidden="true" />
                                         </button>
                                     </div>
 
-                                    <form onSubmit={handleCreateDish} className="space-y-4 text-xs">
-                                        <div>
-                                            <label htmlFor="oa-1" className="block text-zinc-700 font-semibold mb-1">
-                                                Dish Name *
-                                            </label>
-                                            <input id="oa-1"
-                                                type="text"
-                                                required
-                                                placeholder="e.g. Paneer Tikka Masala"
-                                                value={newDishName}
-                                                onChange={(e) => setNewDishName(e.target.value)}
-                                                className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                            />
-                                        </div>
-
-                                        <div className="grid grid-cols-2 gap-3">
+                                    <form onSubmit={handleCreateDish} className="flex flex-col min-h-0">
+                                        <div className="px-5 py-4 space-y-4 overflow-y-auto">
                                             <div>
-                                                <label htmlFor="oa-2" className="block text-zinc-700 font-semibold mb-1">
-                                                    Base Price (₹) *
+                                                <label htmlFor="oa-1" className={LABEL}>
+                                                    Dish name
                                                 </label>
-                                                <input id="oa-2"
-                                                    type="number"
+                                                <input
+                                                    id="oa-1"
+                                                    type="text"
                                                     required
-                                                    min="0"
-                                                    step="1"
-                                                    placeholder="e.g. 320"
-                                                    value={newDishPrice}
-                                                    onChange={(e) => setNewDishPrice(e.target.value)}
-                                                    className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground font-mono focus:outline-none focus:border-brand"
+                                                    autoFocus
+                                                    placeholder="e.g. Paneer Tikka Masala"
+                                                    value={newDishName}
+                                                    onChange={(e) => setNewDishName(e.target.value)}
+                                                    className={INPUT}
+                                                />
+                                            </div>
+
+                                            <div className="grid grid-cols-2 gap-3">
+                                                <div>
+                                                    <label htmlFor="oa-2" className={LABEL}>
+                                                        Base price (₹)
+                                                    </label>
+                                                    <input
+                                                        id="oa-2"
+                                                        type="number"
+                                                        required
+                                                        min="0"
+                                                        step="1"
+                                                        placeholder="320"
+                                                        value={newDishPrice}
+                                                        onChange={(e) => setNewDishPrice(e.target.value)}
+                                                        className={`${INPUT} font-mono tabular-nums`}
+                                                    />
+                                                </div>
+
+                                                <div role="group" aria-labelledby="oa-diet-label">
+                                                    <span id="oa-diet-label" className={LABEL}>
+                                                        Diet
+                                                    </span>
+                                                    <div className="grid grid-cols-2 rounded-lg border border-zinc-300 overflow-hidden">
+                                                        <button
+                                                            type="button"
+                                                            aria-pressed={newDishIsVeg}
+                                                            onClick={() => setNewDishIsVeg(true)}
+                                                            className={`min-h-11 inline-flex items-center justify-center gap-1.5 text-sm font-medium transition cursor-pointer ${FOCUS} ${
+                                                                newDishIsVeg ? 'bg-emerald-50 text-emerald-900' : 'bg-white text-zinc-700 hover:bg-zinc-50'
+                                                            }`}
+                                                        >
+                                                            <DietMark isVeg />
+                                                            Veg
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            aria-pressed={!newDishIsVeg}
+                                                            onClick={() => setNewDishIsVeg(false)}
+                                                            className={`min-h-11 inline-flex items-center justify-center gap-1.5 text-sm font-medium border-l border-zinc-300 transition cursor-pointer ${FOCUS} ${
+                                                                !newDishIsVeg ? 'bg-red-50 text-red-900' : 'bg-white text-zinc-700 hover:bg-zinc-50'
+                                                            }`}
+                                                        >
+                                                            <DietMark isVeg={false} />
+                                                            Non-veg
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                <div>
+                                                    <label htmlFor="oa-3" className={LABEL}>
+                                                        Category
+                                                    </label>
+                                                    <select
+                                                        id="oa-3"
+                                                        value={newDishCategory}
+                                                        onChange={(e) => setNewDishCategory(e.target.value)}
+                                                        className={INPUT}
+                                                    >
+                                                        {categories.map((c) => (
+                                                            <option key={c.id} value={c.id}>
+                                                                {c.name}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+                                                </div>
+
+                                                <div>
+                                                    <label htmlFor="oa-4" className={LABEL}>
+                                                        Kitchen station
+                                                    </label>
+                                                    <select
+                                                        id="oa-4"
+                                                        value={newDishStation}
+                                                        onChange={(e) => setNewDishStation(e.target.value)}
+                                                        className={INPUT}
+                                                    >
+                                                        <option value="">No station (floor only)</option>
+                                                        {stations.map((s) => (
+                                                            <option key={s.id} value={s.id}>
+                                                                {s.name}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+                                                </div>
+                                            </div>
+
+                                            <div>
+                                                <label htmlFor="oa-5" className={LABEL}>
+                                                    Spice level
+                                                </label>
+                                                <select
+                                                    id="oa-5"
+                                                    value={newDishSpice}
+                                                    onChange={(e) => setNewDishSpice(e.target.value as SpiceLevel)}
+                                                    className={INPUT}
+                                                >
+                                                    <option value="NONE">None / sweet</option>
+                                                    <option value="MILD">Mild</option>
+                                                    <option value="MEDIUM">Medium</option>
+                                                    <option value="SPICY">Spicy</option>
+                                                </select>
+                                            </div>
+
+                                            <div>
+                                                <label htmlFor="oa-6" className={LABEL}>
+                                                    Description
+                                                </label>
+                                                <textarea
+                                                    id="oa-6"
+                                                    rows={2}
+                                                    placeholder="Fresh cottage cheese simmered in roasted tomato gravy"
+                                                    value={newDishDesc}
+                                                    onChange={(e) => setNewDishDesc(e.target.value)}
+                                                    className={INPUT}
                                                 />
                                             </div>
 
                                             <div>
-                                                <label className="block text-zinc-700 font-semibold mb-1">
-                                                    Diet Type
+                                                <label htmlFor="oa-7" className={LABEL}>
+                                                    Allergens <span className="font-normal text-zinc-600">(comma separated)</span>
                                                 </label>
-                                                <div className="flex items-center gap-2 pt-1">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setNewDishIsVeg(true)}
-                                                        className={`min-h-11 flex-1 py-1.5 rounded-xl font-bold transition ${
-                                                            newDishIsVeg
-                                                                ? 'bg-emerald-600 text-foreground'
-                                                                : 'bg-background text-muted-foreground border border-border'
-                                                        }`}
-                                                    >
-                                                        Veg
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setNewDishIsVeg(false)}
-                                                        className={`min-h-11 flex-1 py-1.5 rounded-xl font-bold transition ${
-                                                            !newDishIsVeg
-                                                                ? 'bg-red-600 text-foreground'
-                                                                : 'bg-background text-muted-foreground border border-border'
-                                                        }`}
-                                                    >
-                                                        Non-Veg
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label htmlFor="oa-3" className="block text-zinc-700 font-semibold mb-1">
-                                                    Category *
-                                                </label>
-                                                <select id="oa-3"
-                                                    value={newDishCategory}
-                                                    onChange={(e) => setNewDishCategory(e.target.value)}
-                                                    className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                                >
-                                                    {categories.map((c) => (
-                                                        <option key={c.id} value={c.id}>
-                                                            {c.name}
-                                                        </option>
-                                                    ))}
-                                                </select>
+                                                <input
+                                                    id="oa-7"
+                                                    type="text"
+                                                    placeholder="Dairy, Nuts, Gluten"
+                                                    value={newDishAllergens}
+                                                    onChange={(e) => setNewDishAllergens(e.target.value)}
+                                                    className={INPUT}
+                                                />
                                             </div>
 
                                             <div>
-                                                <label htmlFor="oa-4" className="block text-zinc-700 font-semibold mb-1">
-                                                    Kitchen Station
+                                                <label htmlFor="oa-8" className={LABEL}>
+                                                    Image URL <span className="font-normal text-zinc-600">(optional)</span>
                                                 </label>
-                                                <select id="oa-4"
-                                                    value={newDishStation}
-                                                    onChange={(e) => setNewDishStation(e.target.value)}
-                                                    className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                                >
-                                                    <option value="">No Station (Floor Only)</option>
-                                                    {stations.map((s) => (
-                                                        <option key={s.id} value={s.id}>
-                                                            {s.name}
-                                                        </option>
-                                                    ))}
-                                                </select>
+                                                <input
+                                                    id="oa-8"
+                                                    type="url"
+                                                    placeholder="https://images.unsplash.com/..."
+                                                    value={newDishImageUrl}
+                                                    onChange={(e) => setNewDishImageUrl(e.target.value)}
+                                                    className={INPUT}
+                                                />
                                             </div>
                                         </div>
 
-                                        <div>
-                                            <label htmlFor="oa-5" className="block text-zinc-700 font-semibold mb-1">
-                                                Spice Level
-                                            </label>
-                                            <select id="oa-5"
-                                                value={newDishSpice}
-                                                onChange={(e) => setNewDishSpice(e.target.value as SpiceLevel)}
-                                                className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                            >
-                                                <option value="NONE">None / Sweet</option>
-                                                <option value="MILD">Mild</option>
-                                                <option value="MEDIUM">Medium</option>
-                                                <option value="SPICY">Spicy 🔥</option>
-                                            </select>
-                                        </div>
-
-                                        <div>
-                                            <label htmlFor="oa-6" className="block text-zinc-700 font-semibold mb-1">
-                                                Description
-                                            </label>
-                                            <textarea id="oa-6"
-                                                rows={2}
-                                                placeholder="Fresh cottage cheese simmered in roasted tomato gravy..."
-                                                value={newDishDesc}
-                                                onChange={(e) => setNewDishDesc(e.target.value)}
-                                                className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                            />
-                                        </div>
-
-                                        <div>
-                                            <label htmlFor="oa-7" className="block text-zinc-700 font-semibold mb-1">
-                                                Allergens (comma separated)
-                                            </label>
-                                            <input id="oa-7"
-                                                type="text"
-                                                placeholder="Dairy, Nuts, Gluten"
-                                                value={newDishAllergens}
-                                                onChange={(e) => setNewDishAllergens(e.target.value)}
-                                                className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                            />
-                                        </div>
-
-                                        <div>
-                                            <label htmlFor="oa-8" className="block text-zinc-700 font-semibold mb-1">
-                                                Image URL (optional)
-                                            </label>
-                                            <input id="oa-8"
-                                                type="url"
-                                                placeholder="https://images.unsplash.com/..."
-                                                value={newDishImageUrl}
-                                                onChange={(e) => setNewDishImageUrl(e.target.value)}
-                                                className="min-h-11 w-full bg-background border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                            />
-                                        </div>
-
-                                        <div className="pt-2 flex items-center justify-end gap-2">
+                                        <div className="px-5 py-4 border-t border-border flex items-center justify-end gap-2 shrink-0">
                                             <button
                                                 type="button"
                                                 onClick={() => setIsAddDishModalOpen(false)}
-                                                className="min-h-11 px-4 py-2 rounded-xl bg-muted text-zinc-700 hover:bg-muted transition"
+                                                className={`min-h-11 px-4 rounded-lg bg-white border border-zinc-300 text-zinc-800 text-sm font-medium hover:bg-zinc-50 transition cursor-pointer ${FOCUS}`}
                                             >
                                                 Cancel
                                             </button>
                                             <button
                                                 type="submit"
                                                 disabled={isPending}
-                                                className="min-h-11 px-5 py-2 rounded-xl bg-brand hover:bg-brand text-brand-foreground font-bold transition disabled:opacity-50"
+                                                className={`min-h-11 px-6 rounded-lg bg-brand text-brand-foreground text-sm font-semibold hover:opacity-90 transition cursor-pointer disabled:opacity-60 ${FOCUS}`}
                                             >
-                                                {isPending ? 'Adding...' : 'Add Dish'}
+                                                {isPending ? 'Adding…' : 'Add dish'}
                                             </button>
                                         </div>
                                     </form>
@@ -1172,27 +1273,34 @@ export function OwnerAdminDashboard({
                 )}
 
                 {/* -------------------------------------------------------------
-                    TAB 3: QR STANDEES & TABLES
+                    TAB 3: TABLES & QR PRINT STUDIO
                    ------------------------------------------------------------- */}
                 {activeTab === 'qrs' && (
-                    <div className="space-y-6">
-                        {/* Header Action */}
-                        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 print:hidden">
+                    <div
+                        role="tabpanel"
+                        id="owner-panel-qrs"
+                        aria-labelledby="owner-tab-qrs"
+                        className="space-y-6"
+                    >
+                        <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-3 print:hidden">
                             <div>
-                                <h2 className="text-xl font-bold text-foreground tracking-tight">
-                                    Table QR Standees ({tables.length} Tables)
+                                <h2 className="text-xl font-bold text-zinc-900 tracking-tight">
+                                    Tables &amp; QRs
+                                    <span className="ml-2 text-sm font-mono tabular-nums font-medium text-zinc-600">
+                                        {tables.length} tables
+                                    </span>
                                 </h2>
-                                <p className="text-xs text-muted-foreground">
-                                    Print ready high-contrast QR codes formatted for table acrylic standees or tent cards.
+                                <p className="text-sm text-zinc-600 mt-0.5">
+                                    High-contrast QR cards, ready for acrylic standees or tent cards. Each opens its own table.
                                 </p>
                             </div>
 
                             <button
                                 type="button"
                                 onClick={() => window.print()}
-                                className="min-h-11 inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-muted hover:bg-muted text-foreground font-bold text-xs border border-border transition shadow cursor-pointer"
+                                className={`min-h-12 inline-flex items-center gap-2 px-6 rounded-lg bg-brand hover:opacity-90 text-brand-foreground font-semibold text-sm transition cursor-pointer ${FOCUS}`}
                             >
-                                <Printer className="w-4 h-4 text-orange-700" />
+                                <Printer className="w-4 h-4" aria-hidden="true" />
                                 <span>Print All Table QRs</span>
                             </button>
                         </div>
@@ -1207,265 +1315,398 @@ export function OwnerAdminDashboard({
                             </p>
                         </div>
 
-                        {/* QR Standees Grid */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 print:grid-cols-2 print:gap-8">
-                            {tables.map((table) => {
-                                const tableUrl = `${origin}/r/${restaurant.slug}/t/${table.table_code}`;
-                                const isCopied = copiedUrl === table.id;
+                        {tables.length === 0 ? (
+                            <div className="p-12 text-center border border-dashed border-zinc-300 rounded-xl text-zinc-600 text-sm print:hidden">
+                                No tables yet. Tables created for this restaurant will appear here with a printable QR each.
+                            </div>
+                        ) : (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5 print:grid-cols-2 print:gap-8">
+                                {sortedTables.map((table) => {
+                                    const tableUrl = `${origin}/r/${restaurant.slug}/t/${table.table_code}`;
+                                    const isCopied = copiedUrl === table.id;
 
-                                return (
-                                    <div
-                                        key={table.id}
-                                        className="p-6 rounded-3xl bg-card/90 border border-border flex flex-col items-center text-center justify-between shadow-lg print:border-2 print:border-black print:bg-white print:text-black print:p-8 print:break-inside-avoid"
-                                    >
-                                        <div className="space-y-1 mb-4">
+                                    return (
+                                        <div
+                                            key={table.id}
+                                            className="p-5 rounded-xl bg-white border border-zinc-200 flex flex-col items-center text-center shadow-sm print:shadow-none print:border-2 print:border-black print:bg-white print:text-black print:p-8 print:break-inside-avoid"
+                                        >
                                             <div
-                                                className="w-10 h-10 rounded-2xl mx-auto flex items-center justify-center font-bold text-foreground text-sm mb-2 shadow print:border print:border-black print:text-black print:bg-transparent"
-                                                style={{ backgroundColor: restaurant.primary_color || '#EA580C' }}
+                                                className="px-4 py-1 rounded-lg font-mono font-bold text-2xl tracking-tight tabular-nums print:border print:border-black print:!bg-transparent print:!text-black"
+                                                style={{ backgroundColor: brandColor, color: brandOn }}
                                             >
                                                 {table.table_code}
                                             </div>
-                                            <h3 className="font-extrabold text-lg text-foreground print:text-black">
+                                            <h3 className="font-semibold text-base text-zinc-900 mt-2 print:text-black">
                                                 {table.display_name}
                                             </h3>
-                                            <p className="text-xs text-muted-foreground print:text-gray-600 font-medium">
-                                                Capacity: {table.capacity} Diners • {restaurant.name}
+                                            <p className="text-xs text-zinc-600 print:text-gray-700 mt-0.5">
+                                                Seats {table.capacity} · {restaurant.name}
                                             </p>
+
+                                            <div className="p-3 bg-white rounded-lg border border-zinc-200 my-4 print:border-0">
+                                                <QRCodeSVG
+                                                    value={tableUrl}
+                                                    size={160}
+                                                    level="H"
+                                                    marginSize={2}
+                                                />
+                                            </div>
+
+                                            <p className="text-sm text-zinc-800 print:text-black font-medium">
+                                                Point your camera to view the menu &amp; order
+                                            </p>
+                                            <p className="text-[11px] font-mono text-zinc-500 print:text-gray-600 mt-1 break-all">
+                                                {tableUrl.replace(/^https?:\/\//, '')}
+                                            </p>
+
+                                            {/* Screen only actions */}
+                                            <div className="w-full flex items-center gap-2 print:hidden border-t border-zinc-200 pt-3 mt-4">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleCopy(tableUrl, table.id)}
+                                                    className={`min-h-11 flex-1 px-2 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-sm font-medium text-zinc-800 transition flex items-center justify-center gap-1.5 cursor-pointer ${FOCUS}`}
+                                                >
+                                                    {isCopied ? (
+                                                        <>
+                                                            <Check className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+                                                            <span>Copied</span>
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <Copy className="w-4 h-4" aria-hidden="true" />
+                                                            <span>Copy URL</span>
+                                                        </>
+                                                    )}
+                                                </button>
+
+                                                <a
+                                                    href={tableUrl}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className={`min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-800 transition ${FOCUS}`}
+                                                    title="Open in new tab"
+                                                    aria-label={`Open ${table.display_name} in new tab`}
+                                                >
+                                                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                                                </a>
+                                            </div>
                                         </div>
-
-                                        {/* QR Code Container */}
-                                        <div className="p-4 bg-white rounded-2xl shadow-inner border border-zinc-200/80 mb-4">
-                                            <QRCodeSVG
-                                                value={tableUrl}
-                                                size={160}
-                                                level="H"
-                                                marginSize={2}
-                                            />
-                                        </div>
-
-                                        <p className="text-xs text-muted-foreground print:text-black font-semibold mb-4">
-                                            Point phone camera to view menu &amp; order
-                                        </p>
-
-                                        {/* Screen Only Action Buttons */}
-                                        <div className="w-full flex items-center justify-center gap-2 print:hidden border-t border-border pt-3">
-                                            <button
-                                                type="button"
-                                                onClick={() => handleCopy(tableUrl, table.id)}
-                                                className="min-h-11 flex-1 py-2 px-2 rounded-xl bg-muted hover:bg-muted text-xs font-semibold text-zinc-700 transition flex items-center justify-center gap-1.5 cursor-pointer"
-                                            >
-                                                {isCopied ? (
-                                                    <>
-                                                        <Check className="w-3.5 h-3.5 text-emerald-700" />
-                                                        <span>Copied</span>
-                                                    </>
-                                                ) : (
-                                                    <>
-                                                        <Copy className="w-3.5 h-3.5" />
-                                                        <span>Copy URL</span>
-                                                    </>
-                                                )}
-                                            </button>
-
-                                            <a
-                                                href={tableUrl}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="min-h-11 min-w-11 inline-flex items-center justify-center p-2 rounded-xl bg-muted hover:bg-muted text-zinc-700 transition"
-                                                title="Open in new tab" aria-label="Open in new tab"
-                                            >
-                                                <ExternalLink className="w-4 h-4 text-orange-700" />
-                                            </a>
-                                        </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
                     </div>
                 )}
 
                 {/* -------------------------------------------------------------
-                    TAB 4: RESTAURANT SETTINGS
+                    TAB 4: STAFF PINS & SETTINGS
                    ------------------------------------------------------------- */}
                 {activeTab === 'settings' && (
-                    <div className="max-w-2xl mx-auto space-y-6">
-                        <div>
-                            <h2 className="text-xl font-bold text-foreground tracking-tight">
-                                Restaurant Operational Settings
-                            </h2>
-                            <p className="text-xs text-muted-foreground">
-                                Update branding, tax percentage, Wi-Fi credentials, and Google review link.
-                            </p>
-                        </div>
-
-                        <form
-                            onSubmit={handleSaveSettings}
-                            className="p-6 rounded-3xl bg-card/80 border border-border backdrop-blur space-y-5 text-xs"
-                        >
-                            {/* Restaurant Name */}
-                            <div>
-                                <label htmlFor="oa-9" className="block text-zinc-700 font-semibold mb-1.5">
-                                    Restaurant Name *
-                                </label>
-                                <input id="oa-9"
-                                    type="text"
-                                    required
-                                    value={settingsForm.name}
-                                    onChange={(e) =>
-                                        setSettingsForm((prev) => ({ ...prev, name: e.target.value }))
-                                    }
-                                    className="min-h-11 w-full bg-background border border-border rounded-2xl px-4 py-2.5 text-foreground focus:outline-none focus:border-brand font-medium"
-                                />
-                            </div>
-
-                            {/* Brand Color & Tax */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div
+                        role="tabpanel"
+                        id="owner-panel-settings"
+                        aria-labelledby="owner-tab-settings"
+                        className="space-y-8"
+                    >
+                        {/* Staff PINs */}
+                        <section aria-labelledby="pins-heading" className="space-y-4">
+                            <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-3">
                                 <div>
-                                    <label htmlFor="oa-10" className="block text-zinc-700 font-semibold mb-1.5">
-                                        Brand Primary Color (Hex) *
-                                    </label>
-                                    <div className="flex items-center gap-2">
-                                        <input id="oa-10"
-                                            type="color"
-                                            value={settingsForm.primaryColor}
-                                            onChange={(e) =>
-                                                setSettingsForm((prev) => ({
-                                                    ...prev,
-                                                    primaryColor: e.target.value,
-                                                }))
-                                            }
-                                            className="min-h-11 w-10 h-10 rounded-xl bg-transparent border-0 cursor-pointer"
-                                        />
-                                        <input
-                                            type="text"
-                                            aria-label="Brand color hex code"
-                                            spellCheck={false}
-                                            required
-                                            value={settingsForm.primaryColor}
-                                            onChange={(e) =>
-                                                setSettingsForm((prev) => ({
-                                                    ...prev,
-                                                    primaryColor: e.target.value,
-                                                }))
-                                            }
-                                            className="min-h-11 flex-1 bg-background border border-border rounded-2xl px-4 py-2 text-foreground font-mono uppercase focus:outline-none focus:border-brand"
-                                        />
-                                    </div>
-                                </div>
-
-                                <div>
-                                    <label htmlFor="oa-11" className="block text-zinc-700 font-semibold mb-1.5">
-                                        GST / Tax Percentage (%) *
-                                    </label>
-                                    <input id="oa-11"
-                                        type="number"
-                                        step="0.1"
-                                        min="0"
-                                        max="100"
-                                        required
-                                        value={settingsForm.taxPercentage}
-                                        onChange={(e) =>
-                                            setSettingsForm((prev) => ({
-                                                ...prev,
-                                                taxPercentage: parseFloat(e.target.value) || 0,
-                                            }))
-                                        }
-                                        className="min-h-11 w-full bg-background border border-border rounded-2xl px-4 py-2.5 text-foreground font-mono focus:outline-none focus:border-brand"
-                                    />
-                                </div>
-                            </div>
-
-                            {/* Wi-Fi Settings */}
-                            <div className="p-4 rounded-2xl bg-background/60 border border-border space-y-3">
-                                <div className="flex items-center gap-2 text-zinc-700 font-bold">
-                                    <Wifi className="w-4 h-4 text-blue-700" />
-                                    <span>Guest Wi-Fi Auto-Share</span>
-                                </div>
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                    <div>
-                                        <label htmlFor="oa-12" className="block text-muted-foreground text-xs mb-1">
-                                            Wi-Fi SSID (Network Name)
-                                        </label>
-                                        <input id="oa-12"
-                                            type="text"
-                                            placeholder="e.g. Garnish_Guest_WiFi"
-                                            value={settingsForm.wifiSsid || ''}
-                                            onChange={(e) =>
-                                                setSettingsForm((prev) => ({ ...prev, wifiSsid: e.target.value }))
-                                            }
-                                            className="min-h-11 w-full bg-card border border-border rounded-xl px-3 py-2 text-foreground focus:outline-none focus:border-brand"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label htmlFor="oa-13" className="block text-muted-foreground text-xs mb-1">
-                                            Wi-Fi Password
-                                        </label>
-                                        <input id="oa-13"
-                                            type="text"
-                                            placeholder="e.g. Welcome@2026"
-                                            value={settingsForm.wifiPassword || ''}
-                                            onChange={(e) =>
-                                                setSettingsForm((prev) => ({
-                                                    ...prev,
-                                                    wifiPassword: e.target.value,
-                                                }))
-                                            }
-                                            className="min-h-11 w-full bg-card border border-border rounded-xl px-3 py-2 text-foreground font-mono focus:outline-none focus:border-brand"
-                                        />
-                                    </div>
-                                </div>
-                            </div>
-
-                            {/* UPI ID & Google Review */}
-                            <div className="space-y-3">
-                                <div>
-                                    <label htmlFor="oa-14" className="block text-zinc-700 font-semibold mb-1">
-                                        UPI ID / VPA (Instant Settlement)
-                                    </label>
-                                    <input id="oa-14"
-                                        type="text"
-                                        placeholder="e.g. restaurant@okaxis or paytmqr..."
-                                        value={settingsForm.upiId || ''}
-                                        onChange={(e) =>
-                                            setSettingsForm((prev) => ({ ...prev, upiId: e.target.value }))
-                                        }
-                                        className="min-h-11 w-full bg-background border border-border rounded-2xl px-4 py-2.5 text-foreground font-mono focus:outline-none focus:border-brand"
-                                    />
-                                </div>
-
-                                <div>
-                                    <label htmlFor="oa-15" className="block text-zinc-700 font-semibold mb-1">
-                                        Google Review Direct URL (for 4–5★ redirect funnel)
-                                    </label>
-                                    <input id="oa-15"
-                                        type="url"
-                                        placeholder="https://g.page/r/..."
-                                        value={settingsForm.googleReviewUrl || ''}
-                                        onChange={(e) =>
-                                            setSettingsForm((prev) => ({
-                                                ...prev,
-                                                googleReviewUrl: e.target.value,
-                                            }))
-                                        }
-                                        className="min-h-11 w-full bg-background border border-border rounded-2xl px-4 py-2.5 text-foreground focus:outline-none focus:border-brand"
-                                    />
-                                    <p className="text-xs text-muted-foreground mt-1">
-                                        When diners leave a 4 or 5 star review, they are seamlessly prompted to post it on this link.
+                                    <h2 id="pins-heading" className="text-xl font-bold text-zinc-900 tracking-tight">
+                                        Staff PINs
+                                    </h2>
+                                    <p className="text-sm text-zinc-600 mt-0.5">
+                                        Each role signs in with a 4-digit PIN on its own screen. No accounts to manage.
                                     </p>
                                 </div>
-                            </div>
-
-                            {/* Submit Button */}
-                            <div className="pt-3">
                                 <button
-                                    type="submit"
-                                    disabled={isPending}
-                                    className="min-h-11 w-full py-3.5 rounded-2xl bg-brand hover:bg-brand text-brand-foreground font-extrabold text-sm transition shadow-lg shadow-black/10 cursor-pointer disabled:opacity-50"
+                                    type="button"
+                                    onClick={() => setShowPins((v) => !v)}
+                                    aria-pressed={showPins}
+                                    className={`min-h-11 inline-flex items-center gap-2 px-4 rounded-lg bg-white border border-zinc-300 hover:border-zinc-400 text-sm font-medium text-zinc-800 transition cursor-pointer ${FOCUS}`}
                                 >
-                                    {isPending ? 'Saving Settings...' : 'Save Restaurant Settings'}
+                                    {showPins ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
+                                    <span>{showPins ? 'Hide PINs' : 'Show PINs'}</span>
                                 </button>
                             </div>
-                        </form>
+
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                {staffByRole.map(({ role, users }) => {
+                                    const meta = ROLE_META[role];
+                                    return (
+                                        <div key={role} className="p-5 rounded-xl bg-card border border-border flex flex-col gap-3">
+                                            <div className="flex items-center gap-2">
+                                                <KeyRound className="w-4 h-4 text-zinc-700" aria-hidden="true" />
+                                                <h3 className="font-semibold text-base text-zinc-900">{meta.label}</h3>
+                                            </div>
+
+                                            {users.length === 0 ? (
+                                                <p className="text-sm text-zinc-600">No {meta.label.toLowerCase()} PIN is set up yet.</p>
+                                            ) : (
+                                                users.map((u) => (
+                                                    <div key={u.id} className="space-y-1.5">
+                                                        <div
+                                                            className="flex gap-1.5"
+                                                            role="img"
+                                                            aria-label={showPins ? `${u.name} PIN ${u.pin.split('').join(' ')}` : `${u.name} PIN hidden`}
+                                                        >
+                                                            {u.pin.split('').map((digit, i) => (
+                                                                <span
+                                                                    key={i}
+                                                                    className={`size-11 inline-flex items-center justify-center rounded-lg border text-xl font-mono font-semibold tabular-nums ${
+                                                                        u.active
+                                                                            ? 'bg-zinc-50 border-zinc-300 text-zinc-900'
+                                                                            : 'bg-zinc-100 border-zinc-200 text-zinc-500 line-through'
+                                                                    }`}
+                                                                    aria-hidden="true"
+                                                                >
+                                                                    {showPins ? digit : '•'}
+                                                                </span>
+                                                            ))}
+                                                        </div>
+                                                        <p className="text-xs text-zinc-600">
+                                                            {u.name}
+                                                            {!u.active && <span className="font-semibold text-red-800"> · Disabled</span>}
+                                                        </p>
+                                                    </div>
+                                                ))
+                                            )}
+
+                                            <a
+                                                href={meta.path(restaurant.slug)}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className={`mt-auto min-h-11 inline-flex items-center gap-2 text-sm font-medium text-zinc-800 hover:text-zinc-950 underline underline-offset-4 decoration-zinc-400 ${FOCUS}`}
+                                            >
+                                                <span>{meta.where}</span>
+                                                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                                            </a>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </section>
+
+                        {/* Settings + live brand preview */}
+                        <section aria-labelledby="settings-heading" className="space-y-4">
+                            <div>
+                                <h2 id="settings-heading" className="text-xl font-bold text-zinc-900 tracking-tight">
+                                    Branding &amp; restaurant settings
+                                </h2>
+                                <p className="text-sm text-zinc-600 mt-0.5">
+                                    Brand color, GST, guest Wi-Fi, UPI and your Google review link.
+                                </p>
+                            </div>
+
+                            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-6 items-start">
+                                <form
+                                    onSubmit={handleSaveSettings}
+                                    className="p-5 sm:p-6 rounded-xl bg-card border border-border space-y-6"
+                                >
+                                    <div>
+                                        <label htmlFor="oa-9" className={LABEL}>
+                                            Restaurant name
+                                        </label>
+                                        <input
+                                            id="oa-9"
+                                            type="text"
+                                            required
+                                            value={settingsForm.name}
+                                            onChange={(e) =>
+                                                setSettingsForm((prev) => ({ ...prev, name: e.target.value }))
+                                            }
+                                            className={INPUT}
+                                        />
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div>
+                                            <label htmlFor="oa-10" className={LABEL}>
+                                                Brand color
+                                            </label>
+                                            <div className="flex items-center gap-2">
+                                                <input
+                                                    id="oa-10"
+                                                    type="color"
+                                                    value={previewColor}
+                                                    onChange={(e) =>
+                                                        setSettingsForm((prev) => ({
+                                                            ...prev,
+                                                            primaryColor: e.target.value,
+                                                        }))
+                                                    }
+                                                    aria-label="Pick brand color"
+                                                    className={`size-11 rounded-lg border border-zinc-300 bg-white cursor-pointer p-0.5 ${FOCUS}`}
+                                                />
+                                                <input
+                                                    type="text"
+                                                    aria-label="Brand color hex code"
+                                                    spellCheck={false}
+                                                    required
+                                                    value={settingsForm.primaryColor}
+                                                    onChange={(e) =>
+                                                        setSettingsForm((prev) => ({
+                                                            ...prev,
+                                                            primaryColor: e.target.value,
+                                                        }))
+                                                    }
+                                                    className={`${INPUT} flex-1 font-mono uppercase`}
+                                                />
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <label htmlFor="oa-11" className={LABEL}>
+                                                GST / tax (%)
+                                            </label>
+                                            <input
+                                                id="oa-11"
+                                                type="number"
+                                                step="0.1"
+                                                min="0"
+                                                max="100"
+                                                required
+                                                value={settingsForm.taxPercentage}
+                                                onChange={(e) =>
+                                                    setSettingsForm((prev) => ({
+                                                        ...prev,
+                                                        taxPercentage: parseFloat(e.target.value) || 0,
+                                                    }))
+                                                }
+                                                className={`${INPUT} font-mono tabular-nums`}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div role="group" aria-labelledby="wifi-heading" className="space-y-3 pt-5 border-t border-border">
+                                        <p id="wifi-heading" className="flex items-center gap-2 text-sm font-semibold text-zinc-900">
+                                            <Wifi className="w-4 h-4" aria-hidden="true" />
+                                            Guest Wi-Fi auto-share
+                                        </p>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <div>
+                                                <label htmlFor="oa-12" className={LABEL}>
+                                                    Network name (SSID)
+                                                </label>
+                                                <input
+                                                    id="oa-12"
+                                                    type="text"
+                                                    placeholder="e.g. Garnish_Guest_WiFi"
+                                                    value={settingsForm.wifiSsid || ''}
+                                                    onChange={(e) =>
+                                                        setSettingsForm((prev) => ({ ...prev, wifiSsid: e.target.value }))
+                                                    }
+                                                    className={INPUT}
+                                                />
+                                            </div>
+                                            <div>
+                                                <label htmlFor="oa-13" className={LABEL}>
+                                                    Wi-Fi password
+                                                </label>
+                                                <input
+                                                    id="oa-13"
+                                                    type="text"
+                                                    placeholder="e.g. Welcome@2026"
+                                                    value={settingsForm.wifiPassword || ''}
+                                                    onChange={(e) =>
+                                                        setSettingsForm((prev) => ({
+                                                            ...prev,
+                                                            wifiPassword: e.target.value,
+                                                        }))
+                                                    }
+                                                    className={`${INPUT} font-mono`}
+                                                />
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-4 pt-5 border-t border-border">
+                                        <div>
+                                            <label htmlFor="oa-14" className={LABEL}>
+                                                UPI ID / VPA
+                                            </label>
+                                            <input
+                                                id="oa-14"
+                                                type="text"
+                                                placeholder="e.g. restaurant@okaxis"
+                                                value={settingsForm.upiId || ''}
+                                                onChange={(e) =>
+                                                    setSettingsForm((prev) => ({ ...prev, upiId: e.target.value }))
+                                                }
+                                                className={`${INPUT} font-mono`}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label htmlFor="oa-15" className={LABEL}>
+                                                Google review link
+                                            </label>
+                                            <input
+                                                id="oa-15"
+                                                type="url"
+                                                placeholder="https://g.page/r/..."
+                                                value={settingsForm.googleReviewUrl || ''}
+                                                onChange={(e) =>
+                                                    setSettingsForm((prev) => ({
+                                                        ...prev,
+                                                        googleReviewUrl: e.target.value,
+                                                    }))
+                                                }
+                                                className={INPUT}
+                                            />
+                                            <p className="text-xs text-zinc-600 mt-1.5">
+                                                Guests who rate 4 or 5 stars are invited to post their review here.
+                                            </p>
+                                        </div>
+                                    </div>
+
+                                    <button
+                                        type="submit"
+                                        disabled={isPending}
+                                        className={`min-h-12 w-full rounded-lg bg-brand hover:opacity-90 text-brand-foreground font-semibold text-sm transition cursor-pointer disabled:opacity-60 ${FOCUS}`}
+                                    >
+                                        {isPending ? 'Saving…' : 'Save restaurant settings'}
+                                    </button>
+                                </form>
+
+                                {/* Live brand preview */}
+                                <aside
+                                    aria-label="Live brand preview"
+                                    className="p-5 rounded-xl bg-card border border-border space-y-4 lg:sticky lg:top-40"
+                                >
+                                    <p className="text-sm font-semibold text-zinc-900">Live preview</p>
+                                    <div className="rounded-lg border border-border overflow-hidden bg-background">
+                                        <div className="h-1.5" style={{ backgroundColor: previewColor }} aria-hidden="true" />
+                                        <div className="p-4 space-y-4">
+                                            <div className="flex items-center gap-3">
+                                                <span
+                                                    className="w-10 h-10 rounded-lg flex items-center justify-center font-bold shrink-0"
+                                                    style={{ backgroundColor: previewColor, color: previewOn }}
+                                                >
+                                                    {(settingsForm.name || restaurant.name).charAt(0).toUpperCase()}
+                                                </span>
+                                                <div className="min-w-0">
+                                                    <p className="text-sm font-semibold text-zinc-900 truncate">
+                                                        {settingsForm.name || restaurant.name}
+                                                    </p>
+                                                    <p className="text-xs text-zinc-600">Table T4 · 3 seated</p>
+                                                </div>
+                                            </div>
+                                            <span
+                                                className="w-full inline-flex items-center justify-center min-h-11 px-5 rounded-full text-sm font-semibold"
+                                                style={{ backgroundColor: previewColor, color: previewOn }}
+                                            >
+                                                Add to Table Cart · ₹320
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <p className="text-xs text-zinc-600">
+                                        Buttons, tabs and highlights on the guest menu use this color. Text on it switches between
+                                        white and near-black to stay readable.
+                                    </p>
+                                </aside>
+                            </div>
+                        </section>
                     </div>
                 )}
             </main>

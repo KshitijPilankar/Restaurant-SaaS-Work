@@ -6,6 +6,7 @@ import { revalidatePath } from 'next/cache';
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { CUISINE_PRESETS, CuisinePreset } from '@/lib/presets/cuisines';
 import { TenantStatus, Restaurant } from '@/types/database';
+import { friendlyDbError, isDbUnreachable } from '@/lib/db-errors';
 
 const SUPER_ADMIN_COOKIE = 'dineos_super_admin';
 const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days in seconds
@@ -168,11 +169,20 @@ export async function cloneRestaurantDemo(
     }
 
     // Check if slug is already taken
-    const { data: existingTenant } = await supabaseAdmin
-        .from('restaurants')
-        .select('id')
-        .eq('slug', sanitizedSlug)
-        .maybeSingle();
+    let existingTenant: { id: string } | null = null;
+    try {
+        const { data, error: slugError } = await supabaseAdmin
+            .from('restaurants')
+            .select('id')
+            .eq('slug', sanitizedSlug)
+            .maybeSingle();
+        if (slugError) {
+            return { success: false, error: friendlyDbError(slugError.message) };
+        }
+        existingTenant = data;
+    } catch (err) {
+        return { success: false, error: friendlyDbError(err) };
+    }
 
     if (existingTenant) {
         return { success: false, error: `Restaurant slug "${sanitizedSlug}" is already in use. Choose another slug.` };
@@ -187,27 +197,38 @@ export async function cloneRestaurantDemo(
     const demoExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
     // 1. Insert Restaurant Tenant
-    const { data: restaurant, error: restError } = await supabaseAdmin
-        .from('restaurants')
-        .insert({
-            name: trimmedName,
-            slug: sanitizedSlug,
-            logo_url: input.logoUrl?.trim() || null,
-            cover_image_url: null,
-            primary_color: primaryColor,
-            cuisine_preset: preset.id,
-            tax_percentage: 5.0,
-            wifi_ssid: input.wifiSsid?.trim() || null,
-            wifi_password: input.wifiPassword?.trim() || null,
-            upi_id: input.upiId?.trim() || null,
-            google_review_url: input.googleReviewUrl?.trim() || null,
-            status: 'DEMO',
-            demo_expires_at: demoExpiresAt,
-        })
-        .select()
-        .single();
+    let restaurant: Restaurant | null = null;
+    let restError: { message: string } | null = null;
+    try {
+        const res = await supabaseAdmin
+            .from('restaurants')
+            .insert({
+                name: trimmedName,
+                slug: sanitizedSlug,
+                logo_url: input.logoUrl?.trim() || null,
+                cover_image_url: null,
+                primary_color: primaryColor,
+                cuisine_preset: preset.id,
+                tax_percentage: 5.0,
+                wifi_ssid: input.wifiSsid?.trim() || null,
+                wifi_password: input.wifiPassword?.trim() || null,
+                upi_id: input.upiId?.trim() || null,
+                google_review_url: input.googleReviewUrl?.trim() || null,
+                status: 'DEMO',
+                demo_expires_at: demoExpiresAt,
+            })
+            .select()
+            .single();
+        restaurant = res.data as Restaurant | null;
+        restError = res.error;
+    } catch (err) {
+        return { success: false, error: friendlyDbError(err) };
+    }
 
     if (restError || !restaurant) {
+        if (isDbUnreachable(restError?.message)) {
+            return { success: false, error: friendlyDbError(restError?.message) };
+        }
         return { success: false, error: `Failed to create restaurant: ${restError?.message || 'Unknown error'}` };
     }
 
@@ -345,10 +366,13 @@ export async function cloneRestaurantDemo(
         revalidatePath('/super-admin');
         return { success: true, data: { restaurant } };
     } catch (err) {
-        // Rollback restaurant on creation failure
-        await supabaseAdmin.from('restaurants').delete().eq('id', restaurantId);
-        const message = err instanceof Error ? err.message : 'Unknown error during demo provisioning.';
-        return { success: false, error: message };
+        // Rollback restaurant on creation failure (best effort: the database may be unreachable)
+        try {
+            await supabaseAdmin.from('restaurants').delete().eq('id', restaurantId);
+        } catch {
+            /* nothing more to do; surface the original failure below */
+        }
+        return { success: false, error: friendlyDbError(err, 'Unknown error during demo provisioning.') };
     }
 }
 
@@ -363,13 +387,19 @@ export async function updateTenantStatus(
         return { success: false, error: 'Unauthorized: Master passkey authentication required.' };
     }
 
-    const { error } = await supabaseAdmin
-        .from('restaurants')
-        .update({ status, updated_at: new Date().toISOString() })
-        .eq('id', restaurantId);
+    let error: { message: string } | null = null;
+    try {
+        const res = await supabaseAdmin
+            .from('restaurants')
+            .update({ status, updated_at: new Date().toISOString() })
+            .eq('id', restaurantId);
+        error = res.error;
+    } catch (err) {
+        return { success: false, error: friendlyDbError(err) };
+    }
 
     if (error) {
-        return { success: false, error: error.message };
+        return { success: false, error: friendlyDbError(error.message) };
     }
 
     revalidatePath('/super-admin');
@@ -384,13 +414,19 @@ export async function deleteTenant(restaurantId: string): Promise<ActionResult> 
         return { success: false, error: 'Unauthorized: Master passkey authentication required.' };
     }
 
-    const { error } = await supabaseAdmin
-        .from('restaurants')
-        .delete()
-        .eq('id', restaurantId);
+    let error: { message: string } | null = null;
+    try {
+        const res = await supabaseAdmin
+            .from('restaurants')
+            .delete()
+            .eq('id', restaurantId);
+        error = res.error;
+    } catch (err) {
+        return { success: false, error: friendlyDbError(err) };
+    }
 
     if (error) {
-        return { success: false, error: error.message };
+        return { success: false, error: friendlyDbError(error.message) };
     }
 
     revalidatePath('/super-admin');

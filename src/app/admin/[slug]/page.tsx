@@ -10,6 +10,7 @@ import {
     Payment,
     Order,
     Review,
+    StaffUser,
 } from '@/types/database';
 import { getStaffSession } from '@/app/staff/[slug]/actions';
 import { StaffPinGate } from '@/components/staff/StaffPinGate';
@@ -62,6 +63,7 @@ export default async function RestaurantAdminPage({ params }: AdminPageProps) {
         paymentsRes,
         ordersRes,
         reviewsRes,
+        staffRes,
     ] = await Promise.all([
         supabaseAdmin
             .from('tables')
@@ -101,7 +103,16 @@ export default async function RestaurantAdminPage({ params }: AdminPageProps) {
             .eq('restaurant_id', rest.id)
             .order('created_at', { ascending: false })
             .limit(100),
+        supabaseAdmin
+            .from('staff_users')
+            .select('id, name, role, pin_code, is_active')
+            .eq('restaurant_id', rest.id)
+            .order('created_at', { ascending: true }),
     ]);
+
+    const staff = (
+        (staffRes.data || []) as Pick<StaffUser, 'id' | 'name' | 'role' | 'pin_code' | 'is_active'>[]
+    ).map((s) => ({ id: s.id, name: s.name, role: s.role, pin: s.pin_code, active: s.is_active }));
 
     return (
         <OwnerAdminDashboard
@@ -114,6 +125,7 @@ export default async function RestaurantAdminPage({ params }: AdminPageProps) {
             orders={(ordersRes.data || []) as Order[]}
             reviews={(reviewsRes.data || []) as Review[]}
             adminName={staffSession.name}
+            staff={staff}
         />
     );
 }

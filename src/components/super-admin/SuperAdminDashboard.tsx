@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useTransition, useMemo } from 'react';
+import React, { useEffect, useMemo, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -16,21 +16,21 @@ import {
     Coffee,
     Pizza,
     ChevronDown,
-    ChevronUp,
     Trash2,
     Search,
-    Shield,
-    Sliders,
+    ShieldCheck,
     Wifi,
-    Smartphone,
     X,
-    Building2,
-    Calendar,
+    LayoutGrid,
     ChefHat,
+    Store,
     AlertTriangle,
+    RefreshCw,
+    DatabaseZap,
 } from 'lucide-react';
-import { Restaurant, TenantStatus } from '@/types/database';
+import { Restaurant, StaffRole, TenantStatus } from '@/types/database';
 import { CUISINE_PRESETS, CuisinePreset } from '@/lib/presets/cuisines';
+import { getReadableForeground, sanitizeBrandColor } from '@/lib/brand';
 import {
     cloneRestaurantDemo,
     updateTenantStatus,
@@ -39,8 +39,17 @@ import {
     CloneRestaurantInput,
 } from '@/app/super-admin/actions';
 
+export interface TenantStaffPin {
+    id: string;
+    role: StaffRole;
+    pin: string;
+    active: boolean;
+}
+
 interface SuperAdminDashboardProps {
     initialRestaurants: Restaurant[];
+    staffPins?: Record<string, TenantStaffPin[]>;
+    loadError?: string | null;
 }
 
 const PRESET_ICONS = {
@@ -58,9 +67,41 @@ const COLOR_PALETTE = [
     { label: 'Rose Pink', hex: '#E11D48' },
 ];
 
-export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardProps) {
+const STATUS_STYLES: Record<TenantStatus, { dot: string; select: string; label: string }> = {
+    DEMO: { dot: 'bg-amber-400', select: 'bg-amber-950/50 text-amber-300 border-amber-800/80', label: 'Demo' },
+    TRIAL: { dot: 'bg-sky-400', select: 'bg-sky-950/50 text-sky-300 border-sky-800/80', label: 'Trial' },
+    ACTIVE: { dot: 'bg-emerald-400', select: 'bg-emerald-950/50 text-emerald-300 border-emerald-800/80', label: 'Active' },
+    PAUSED: { dot: 'bg-zinc-400', select: 'bg-zinc-800 text-zinc-300 border-zinc-700', label: 'Paused' },
+};
+
+const PIN_ROLES: { role: StaffRole; label: string }[] = [
+    { role: 'OWNER', label: 'Owner' },
+    { role: 'WAITER', label: 'Waiter' },
+    { role: 'KITCHEN', label: 'Kitchen' },
+];
+
+const FOCUS =
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400';
+const FIELD_LABEL = 'block text-xs font-semibold text-zinc-300 mb-1.5';
+const FIELD_INPUT = `min-h-11 w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-700 rounded-lg text-sm text-white placeholder:text-zinc-500 ${FOCUS}`;
+
+function slugify(value: string): string {
+    return value
+        .toLowerCase()
+        .trim()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+}
+
+export function SuperAdminDashboard({
+    initialRestaurants,
+    staffPins = {},
+    loadError = null,
+}: SuperAdminDashboardProps) {
     const router = useRouter();
     const [restaurants, setRestaurants] = useState<Restaurant[]>(initialRestaurants);
+    // Captured once so demo-expiry math stays stable across re-renders
+    const [now] = useState(() => Date.now());
     const [searchQuery, setSearchQuery] = useState('');
     const [filterStatus, setFilterStatus] = useState<string>('ALL');
 
@@ -82,6 +123,7 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
     const [isCreating, startCreateTransition] = useTransition();
     const [isActionPending, startActionTransition] = useTransition();
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [directoryError, setDirectoryError] = useState<string | null>(null);
     const [successTenant, setSuccessTenant] = useState<Restaurant | null>(null);
 
     // Active QR Modal
@@ -93,16 +135,21 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
     // Copy Feedback Map
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+    // Close the QR modal with Escape
+    useEffect(() => {
+        if (!qrModalTenant) return;
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setQrModalTenant(null);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [qrModalTenant]);
+
     // Handle Name to Slug auto-generation
     const handleNameChange = (val: string) => {
         setName(val);
         if (!slugManuallyEdited) {
-            const autoSlug = val
-                .toLowerCase()
-                .trim()
-                .replace(/[^a-z0-9]+/g, '-')
-                .replace(/^-+|-+$/g, '');
-            setSlug(autoSlug);
+            setSlug(slugify(val));
         }
     };
 
@@ -159,6 +206,7 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
     };
 
     const handleStatusChange = (restaurantId: string, newStatus: TenantStatus) => {
+        setDirectoryError(null);
         startActionTransition(async () => {
             const res = await updateTenantStatus(restaurantId, newStatus);
             if (res.success) {
@@ -166,7 +214,7 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                     prev.map((r) => (r.id === restaurantId ? { ...r, status: newStatus } : r))
                 );
             } else {
-                alert(res.error || 'Failed to update status');
+                setDirectoryError(res.error || 'Failed to update status');
             }
         });
     };
@@ -176,13 +224,14 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
             return;
         }
 
+        setDirectoryError(null);
         startActionTransition(async () => {
             const res = await deleteTenant(restaurantId);
             if (res.success) {
                 setRestaurants((prev) => prev.filter((r) => r.id !== restaurantId));
                 if (successTenant?.id === restaurantId) setSuccessTenant(null);
             } else {
-                alert(res.error || 'Failed to delete tenant');
+                setDirectoryError(res.error || 'Failed to delete tenant');
             }
         });
     };
@@ -216,385 +265,438 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
 
     const getRemainingDays = (expiresAt: string | null) => {
         if (!expiresAt) return null;
-        const diff = new Date(expiresAt).getTime() - Date.now();
-        const days = Math.ceil(diff / (1000 * 60 * 60 * 24));
-        return days;
+        const diff = new Date(expiresAt).getTime() - now;
+        return Math.ceil(diff / (1000 * 60 * 60 * 24));
     };
+
+    // Live brand preview values
+    const safeColor = sanitizeBrandColor(primaryColor);
+    const onBrand = getReadableForeground(safeColor);
+    const selectedPreset = CUISINE_PRESETS[cuisinePreset];
+    const previewName = name.trim() || 'Your Restaurant';
+    const previewSlug = slug || slugify(name) || 'your-restaurant';
+
+    const kpis: { label: string; value: number; dot: string; hint: string }[] = [
+        { label: 'Total Tenants', value: metrics.total, dot: 'bg-zinc-300', hint: 'All restaurants provisioned' },
+        { label: 'Live Demos', value: metrics.demo, dot: 'bg-amber-400', hint: 'Seven-day pitch tenants' },
+        { label: 'Active / Trials', value: metrics.active, dot: 'bg-emerald-400', hint: 'Paying or on trial' },
+        { label: 'Paused', value: metrics.paused, dot: 'bg-zinc-500', hint: 'Guest and staff access off' },
+    ];
 
     return (
         <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans selection:bg-orange-500 selection:text-zinc-950">
             {/* Top Navigation */}
-            <header className="sticky top-0 z-30 bg-zinc-900/90 border-b border-zinc-800 backdrop-blur-md px-4 lg:px-8 py-3.5 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-orange-600 to-amber-500 flex items-center justify-center shadow-md shadow-orange-600/30">
-                        <UtensilsCrossed className="w-5 h-5 text-white" />
+            <header className="sticky top-0 z-30 bg-zinc-950/95 border-b border-zinc-800 backdrop-blur-md px-4 lg:px-8 py-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-orange-500 text-zinc-950 flex items-center justify-center shrink-0">
+                        <UtensilsCrossed className="w-5 h-5" aria-hidden="true" />
                     </div>
-                    <div>
+                    <div className="min-w-0">
                         <div className="flex items-center gap-2">
                             <h1 className="text-base font-bold text-white tracking-tight">DineOS</h1>
-                            <span className="text-xs font-semibold tracking-wider uppercase px-2 py-0.5 rounded-full bg-orange-500/10 text-orange-400 border border-orange-500/20">
+                            <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-zinc-800 text-zinc-200 border border-zinc-700">
                                 Super Admin
                             </span>
                         </div>
-                        <p className="text-xs text-zinc-400">Multi-Tenant Control Room & Pitch Engine</p>
+                        <p className="text-xs text-zinc-400 truncate">Tenant control room and pitch engine</p>
                     </div>
                 </div>
 
-                <div className="flex items-center gap-3">
-                    <div className="hidden sm:flex items-center gap-2 text-xs text-zinc-400 bg-zinc-800/60 px-3 py-1.5 rounded-lg border border-zinc-700/60">
-                        <Shield className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Master Session Active</span>
+                <div className="flex items-center gap-2 shrink-0">
+                    <div className="hidden sm:flex items-center gap-2 text-xs text-zinc-300 px-3 min-h-11">
+                        <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                        <span>Master session active</span>
                     </div>
                     <button
                         onClick={handleLogout}
                         disabled={isActionPending}
-                        className="min-h-11 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 hover:text-white border border-zinc-700 transition cursor-pointer"
+                        className={`min-h-11 inline-flex items-center gap-2 px-3.5 rounded-lg text-sm font-medium text-zinc-200 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 transition cursor-pointer disabled:opacity-50 ${FOCUS}`}
                     >
-                        <LogOut className="w-3.5 h-3.5" />
-                        <span>Sign Out</span>
+                        <LogOut className="w-4 h-4" aria-hidden="true" />
+                        <span>Sign out</span>
                     </button>
                 </div>
             </header>
 
-            {/* Metrics Ribbon */}
-            <div className="bg-zinc-900/40 border-b border-zinc-800/80 px-4 lg:px-8 py-3">
-                <div className="max-w-7xl mx-auto grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl p-3">
-                        <span className="text-xs text-zinc-400">Total Tenants</span>
-                        <div className="text-xl font-bold text-white mt-0.5">{metrics.total}</div>
-                    </div>
-                    <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl p-3">
-                        <span className="text-xs text-amber-400">Live Demos</span>
-                        <div className="text-xl font-bold text-amber-400 mt-0.5">{metrics.demo}</div>
-                    </div>
-                    <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl p-3">
-                        <span className="text-xs text-emerald-400">Active / Trials</span>
-                        <div className="text-xl font-bold text-emerald-400 mt-0.5">{metrics.active}</div>
-                    </div>
-                    <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl p-3">
-                        <span className="text-xs text-zinc-400">Paused</span>
-                        <div className="text-xl font-bold text-zinc-400 mt-0.5">{metrics.paused}</div>
-                    </div>
-                </div>
-            </div>
-
-            {/* Main Content Area */}
             <main className="flex-1 max-w-7xl w-full mx-auto px-4 lg:px-8 py-6 space-y-8">
-                {/* 2-Minute Pitch Cloner Card */}
-                <section className="bg-zinc-900/70 border border-zinc-800 rounded-2xl p-5 lg:p-7 shadow-xl relative overflow-hidden">
-                    <div className="absolute top-0 right-0 w-80 h-80 bg-orange-600/5 rounded-full blur-3xl pointer-events-none" />
+                {/* Database unreachable / load error */}
+                {loadError && (
+                    <div
+                        role="alert"
+                        className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 rounded-xl bg-red-950/40 border border-red-800/70"
+                    >
+                        <DatabaseZap className="w-5 h-5 text-red-300 shrink-0" aria-hidden="true" />
+                        <div className="flex-1 min-w-0">
+                            <p className="text-sm font-semibold text-red-100">{loadError}</p>
+                            <p className="text-xs text-red-200/80 mt-0.5">
+                                Tenant data below may be missing. Resume the project in the Supabase dashboard, then retry.
+                            </p>
+                        </div>
+                        <button
+                            onClick={() => router.refresh()}
+                            className={`min-h-11 inline-flex items-center justify-center gap-2 px-4 rounded-lg text-sm font-semibold bg-red-900/60 hover:bg-red-900 text-red-50 border border-red-700 transition cursor-pointer ${FOCUS}`}
+                        >
+                            <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                            <span>Retry</span>
+                        </button>
+                    </div>
+                )}
 
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-6">
-                        <div>
-                            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-orange-500/10 text-orange-400 border border-orange-500/20 mb-1">
-                                <Sparkles className="w-3.5 h-3.5" /> 2-Minute Pitch Cloner
+                {/* KPI Strip */}
+                <section aria-label="Tenant metrics">
+                    <dl className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-zinc-800 bg-zinc-900 overflow-hidden divide-zinc-800 divide-y lg:divide-y-0 lg:divide-x [&>*:nth-child(odd)]:max-lg:border-r [&>*:nth-child(odd)]:max-lg:border-zinc-800">
+                        {kpis.map((kpi) => (
+                            <div key={kpi.label} className="px-4 py-4 lg:px-5">
+                                <dt className="flex items-center gap-2 text-xs font-medium text-zinc-300">
+                                    <span className={`w-2 h-2 rounded-full ${kpi.dot}`} aria-hidden="true" />
+                                    {kpi.label}
+                                </dt>
+                                <dd className="mt-1.5 text-3xl font-mono font-semibold tabular-nums text-white">
+                                    {kpi.value}
+                                </dd>
+                                <p className="mt-0.5 text-xs text-zinc-400">{kpi.hint}</p>
                             </div>
-                            <h2 className="text-xl font-bold text-white">Generate Live Branded Demo Tenant</h2>
-                            <p className="text-xs text-zinc-400 mt-0.5">
-                                Instantly seeds 15–20 real menu items with photos, kitchen stations, tables, and 4-digit staff PINs.
+                        ))}
+                    </dl>
+                </section>
+
+                {/* 2-Minute Pitch Cloner Card */}
+                <section
+                    aria-labelledby="cloner-heading"
+                    className="bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden"
+                >
+                    <div className="px-5 lg:px-7 pt-5 lg:pt-6 pb-4 border-b border-zinc-800 flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+                        <div>
+                            <h2 id="cloner-heading" className="text-xl font-bold text-white tracking-tight">
+                                2-Minute Pitch Cloner
+                            </h2>
+                            <p className="text-sm text-zinc-300 mt-1 max-w-2xl">
+                                Name the restaurant, pick a cuisine and a brand color. DineOS seeds the menu with photos,
+                                kitchen stations, tables and staff PINs, ready to scan.
                             </p>
                         </div>
                     </div>
 
                     {/* Success Banner */}
                     {successTenant && (
-                        <div className="mb-6 p-4 bg-emerald-950/40 border border-emerald-600/50 rounded-xl text-emerald-200 animate-fadeIn">
-                            <div className="flex items-start justify-between">
-                                <div className="space-y-1">
-                                    <div className="flex items-center gap-2">
-                                        <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                                        <h3 className="font-semibold text-white text-sm">
-                                            Demo Provisioned: {successTenant.name}
-                                        </h3>
-                                    </div>
-                                    <p className="text-xs text-emerald-300">
-                                        Slug: <code className="bg-emerald-900/50 px-1.5 py-0.5 rounded text-emerald-200">/r/{successTenant.slug}/t/T1</code>
-                                    </p>
-                                </div>
+                        <div
+                            role="status"
+                            className="mx-5 lg:mx-7 mt-5 p-4 bg-emerald-950/40 border border-emerald-700/60 rounded-lg text-emerald-100 animate-fadeIn flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                            <div className="min-w-0">
                                 <div className="flex items-center gap-2">
-                                    <button
-                                        onClick={() => setQrModalTenant({ restaurant: successTenant, tableCode: 'T1' })}
-                                        className="min-h-11 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white transition shadow cursor-pointer"
-                                    >
-                                        <QrCode className="w-3.5 h-3.5" />
-                                        <span>Show Table 1 QR</span>
-                                    </button>
-                                    <button
-                                        onClick={() => setSuccessTenant(null)}
-                                        className="min-h-11 text-zinc-400 hover:text-white p-1"
-                                    >
-                                        <X className="w-4 h-4" />
-                                    </button>
+                                    <Check className="w-4 h-4 text-emerald-300" aria-hidden="true" />
+                                    <h3 className="font-semibold text-white text-sm">
+                                        Demo provisioned: {successTenant.name}
+                                    </h3>
                                 </div>
+                                <p className="text-xs text-emerald-200 mt-1 font-mono truncate">
+                                    /r/{successTenant.slug}/t/T1
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                    onClick={() => setQrModalTenant({ restaurant: successTenant, tableCode: 'T1' })}
+                                    className={`min-h-11 inline-flex items-center gap-2 px-4 rounded-lg text-sm font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer ${FOCUS}`}
+                                >
+                                    <QrCode className="w-4 h-4" aria-hidden="true" />
+                                    <span>Show Table 1 QR</span>
+                                </button>
+                                <button
+                                    onClick={() => setSuccessTenant(null)}
+                                    aria-label="Dismiss"
+                                    className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg text-emerald-200 hover:text-white hover:bg-emerald-900/50 transition cursor-pointer ${FOCUS}`}
+                                >
+                                    <X className="w-4 h-4" aria-hidden="true" />
+                                </button>
                             </div>
                         </div>
                     )}
 
                     {/* Error Banner */}
                     {errorMessage && (
-                        <div className="mb-6 p-3.5 bg-red-950/40 border border-red-800/60 rounded-xl text-red-300 text-xs flex items-center justify-between">
-                            <div className="flex items-center gap-2">
-                                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                        <div
+                            role="alert"
+                            className="mx-5 lg:mx-7 mt-5 p-3.5 bg-red-950/40 border border-red-800/70 rounded-lg text-red-100 text-sm flex items-center justify-between gap-3"
+                        >
+                            <div className="flex items-center gap-2 min-w-0">
+                                <AlertTriangle className="w-4 h-4 text-red-300 shrink-0" aria-hidden="true" />
                                 <span>{errorMessage}</span>
                             </div>
-                            <button onClick={() => setErrorMessage(null)} className="min-h-11 text-zinc-400 hover:text-white">
-                                <X className="w-4 h-4" />
+                            <button
+                                onClick={() => setErrorMessage(null)}
+                                aria-label="Dismiss error"
+                                className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg text-red-200 hover:text-white hover:bg-red-900/40 cursor-pointer shrink-0 ${FOCUS}`}
+                            >
+                                <X className="w-4 h-4" aria-hidden="true" />
                             </button>
                         </div>
                     )}
 
-                    <form onSubmit={handleCreateDemo} className="space-y-6">
-                        {/* Row 1: Name & Slug */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <form onSubmit={handleCreateDemo} className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_340px]">
+                        {/* Left: Inputs */}
+                        <div className="p-5 lg:p-7 space-y-6 lg:border-r border-zinc-800">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                <div>
+                                    <label htmlFor="sa-1" className={FIELD_LABEL}>
+                                        Restaurant name
+                                    </label>
+                                    <input
+                                        id="sa-1"
+                                        type="text"
+                                        required
+                                        value={name}
+                                        onChange={(e) => handleNameChange(e.target.value)}
+                                        placeholder="e.g. Copper Chimney or Blue Tokai"
+                                        className={FIELD_INPUT}
+                                    />
+                                </div>
+
+                                <div>
+                                    <label htmlFor="sa-2" className={FIELD_LABEL}>
+                                        Tenant slug (URL path)
+                                    </label>
+                                    <div className="flex items-center rounded-lg bg-zinc-950 border border-zinc-700 overflow-hidden focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-orange-400">
+                                        <span className="px-3 text-xs text-zinc-400 select-none bg-zinc-900 self-stretch flex items-center border-r border-zinc-800 font-mono">
+                                            /r/
+                                        </span>
+                                        <input
+                                            id="sa-2"
+                                            type="text"
+                                            required
+                                            value={slug}
+                                            onChange={(e) => {
+                                                setSlug(e.target.value);
+                                                setSlugManuallyEdited(true);
+                                            }}
+                                            placeholder="copper-chimney"
+                                            className="min-h-11 w-full px-3 py-2 bg-transparent text-white placeholder:text-zinc-500 focus:outline-none text-sm font-mono"
+                                        />
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Cuisine presets */}
+                            <fieldset>
+                                <legend className={FIELD_LABEL}>Cuisine preset and menu template</legend>
+                                <div role="radiogroup" aria-label="Cuisine preset" className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                    {(Object.keys(CUISINE_PRESETS) as CuisinePreset['id'][]).map((presetId) => {
+                                        const preset = CUISINE_PRESETS[presetId];
+                                        const IconComponent = PRESET_ICONS[presetId] || UtensilsCrossed;
+                                        const isSelected = cuisinePreset === presetId;
+
+                                        return (
+                                            <button
+                                                key={presetId}
+                                                type="button"
+                                                role="radio"
+                                                aria-checked={isSelected}
+                                                onClick={() => setCuisinePreset(presetId)}
+                                                className={`min-h-11 text-left p-4 rounded-lg border transition cursor-pointer flex flex-col gap-3 ${FOCUS} ${
+                                                    isSelected
+                                                        ? 'bg-orange-500/10 border-orange-500'
+                                                        : 'bg-zinc-950 border-zinc-800 hover:border-zinc-600'
+                                                }`}
+                                            >
+                                                <div className="flex items-center justify-between">
+                                                    <span
+                                                        className={`w-9 h-9 rounded-lg flex items-center justify-center ${
+                                                            isSelected ? 'bg-orange-500 text-zinc-950' : 'bg-zinc-800 text-zinc-300'
+                                                        }`}
+                                                    >
+                                                        <IconComponent className="w-5 h-5" aria-hidden="true" />
+                                                    </span>
+                                                    <span
+                                                        className={`text-xs font-mono tabular-nums px-2 py-0.5 rounded-md ${
+                                                            isSelected ? 'bg-orange-500/20 text-orange-200' : 'bg-zinc-800 text-zinc-300'
+                                                        }`}
+                                                    >
+                                                        {preset.items.length} dishes
+                                                    </span>
+                                                </div>
+                                                <div>
+                                                    <h4 className="text-sm font-semibold text-white">{preset.label}</h4>
+                                                    <p className="text-xs text-zinc-400 mt-1 line-clamp-2">
+                                                        {preset.stations.join(' · ')}
+                                                    </p>
+                                                </div>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </fieldset>
+
+                            {/* Table count */}
                             <div>
-                                <label htmlFor="sa-1" className="block text-xs font-semibold text-zinc-300 uppercase tracking-wider mb-1.5">
-                                    Restaurant Name *
-                                </label>
-                                <input id="sa-1"
-                                    type="text"
-                                    required
-                                    value={name}
-                                    onChange={(e) => handleNameChange(e.target.value)}
-                                    placeholder="e.g. Copper Chimney or Blue Tokai"
-                                    className="min-h-11 w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-700/80 rounded-xl text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-orange-500 text-sm"
+                                <div className="flex items-center justify-between mb-1.5">
+                                    <label htmlFor="sa-4" className="text-xs font-semibold text-zinc-300">
+                                        Tables
+                                    </label>
+                                    <span className="text-xs font-mono tabular-nums text-zinc-200">
+                                        {tableCount} · T1 to T{tableCount}
+                                    </span>
+                                </div>
+                                <input
+                                    id="sa-4"
+                                    type="range"
+                                    min="1"
+                                    max="30"
+                                    value={tableCount}
+                                    onChange={(e) => setTableCount(Number(e.target.value))}
+                                    className={`min-h-11 w-full accent-orange-500 cursor-pointer ${FOCUS}`}
                                 />
                             </div>
 
-                            <div>
-                                <label htmlFor="sa-2" className="block text-xs font-semibold text-zinc-300 uppercase tracking-wider mb-1.5">
-                                    Tenant Slug (URL Path) *
-                                </label>
-                                <div className="flex items-center rounded-xl bg-zinc-950 border border-zinc-700/80 overflow-hidden focus-within:ring-2 focus-within:ring-orange-500">
-                                    <span className="px-3 text-xs text-zinc-400 select-none bg-zinc-900 py-2.5 border-r border-zinc-800">
-                                        /r/
-                                    </span>
-                                    <input id="sa-2"
-                                        type="text"
-                                        required
-                                        value={slug}
-                                        onChange={(e) => {
-                                            setSlug(e.target.value);
-                                            setSlugManuallyEdited(true);
-                                        }}
-                                        placeholder="copper-chimney"
-                                        className="min-h-11 w-full px-3 py-2 bg-transparent text-white placeholder-zinc-500 focus:outline-none text-sm font-mono"
+                            {/* Expandable Advanced Fields */}
+                            <div className="border-t border-zinc-800 pt-3">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAdvanced(!showAdvanced)}
+                                    aria-expanded={showAdvanced}
+                                    className={`min-h-11 flex items-center gap-2 text-sm font-medium text-zinc-300 hover:text-white transition cursor-pointer rounded-md ${FOCUS}`}
+                                >
+                                    <ChevronDown
+                                        className={`w-4 h-4 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                                        aria-hidden="true"
                                     />
-                                    <span className="px-3 text-xs text-zinc-400 select-none bg-zinc-900 py-2.5 border-l border-zinc-800">
-                                        /t/T1
-                                    </span>
-                                </div>
-                            </div>
-                        </div>
+                                    <span>Optional settings: Wi-Fi, UPI, reviews, logo</span>
+                                </button>
 
-                        {/* Row 2: Cuisine Preset Selection */}
-                        <div>
-                            <label className="block text-xs font-semibold text-zinc-300 uppercase tracking-wider mb-2">
-                                Cuisine Preset & Menu Template *
-                            </label>
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                                {(Object.keys(CUISINE_PRESETS) as CuisinePreset['id'][]).map((presetId) => {
-                                    const preset = CUISINE_PRESETS[presetId];
-                                    const IconComponent = PRESET_ICONS[presetId] || UtensilsCrossed;
-                                    const isSelected = cuisinePreset === presetId;
-
-                                    return (
-                                        <div
-                                            key={presetId}
-                                            onClick={() => setCuisinePreset(presetId)}
-                                            className={`p-4 rounded-xl border transition-all cursor-pointer flex flex-col justify-between ${
-                                                isSelected
-                                                    ? 'bg-orange-500/10 border-orange-500 ring-1 ring-orange-500/30'
-                                                    : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700'
-                                            }`}
-                                        >
-                                            <div className="flex items-start justify-between mb-2">
-                                                <div
-                                                    className={`w-9 h-9 rounded-lg flex items-center justify-center ${
-                                                        isSelected
-                                                            ? 'bg-orange-500 text-zinc-950 shadow-md shadow-orange-500/20'
-                                                            : 'bg-zinc-800 text-zinc-400'
-                                                    }`}
-                                                >
-                                                    <IconComponent className="w-5 h-5" />
-                                                </div>
-                                                <span
-                                                    className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
-                                                        isSelected
-                                                            ? 'bg-orange-500/20 text-orange-300'
-                                                            : 'bg-zinc-800 text-zinc-400'
-                                                    }`}
-                                                >
-                                                    {preset.items.length} Items
-                                                </span>
-                                            </div>
-                                            <div>
-                                                <h4 className="text-sm font-semibold text-white">{preset.label}</h4>
-                                                <p className="text-xs text-zinc-400 mt-1 line-clamp-1">
-                                                    Stations: {preset.stations.join(', ')}
-                                                </p>
-                                            </div>
+                                {showAdvanced && (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3 animate-fadeIn">
+                                        <div>
+                                            <label htmlFor="sa-5" className={FIELD_LABEL}>Logo URL</label>
+                                            <input id="sa-5" type="url" value={logoUrl} onChange={(e) => setLogoUrl(e.target.value)} placeholder="https://example.com/logo.png" className={FIELD_INPUT} />
                                         </div>
-                                    );
-                                })}
-                            </div>
-                        </div>
-
-                        {/* Row 3: Brand Color & Table Count */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div>
-                                <label htmlFor="sa-3" className="block text-xs font-semibold text-zinc-300 uppercase tracking-wider mb-1.5">
-                                    Primary Brand Color
-                                </label>
-                                <div className="space-y-2">
-                                    <div className="flex items-center gap-2">
-                                        <div className="relative">
-                                            <input id="sa-3"
-                                                type="color"
-                                                value={primaryColor}
-                                                onChange={(e) => setPrimaryColor(e.target.value)}
-                                                className="min-h-11 w-10 h-10 rounded-lg border border-zinc-700 bg-zinc-950 cursor-pointer overflow-hidden p-0"
-                                            />
+                                        <div>
+                                            <label htmlFor="sa-6" className={FIELD_LABEL}>UPI ID</label>
+                                            <input id="sa-6" type="text" value={upiId} onChange={(e) => setUpiId(e.target.value)} placeholder="copperchimney@okhdfcbank" className={`${FIELD_INPUT} font-mono`} />
                                         </div>
-                                        <input
-                                            type="text"
-                                            value={primaryColor}
-                                            onChange={(e) => setPrimaryColor(e.target.value)}
-                                            placeholder="#EA580C"
-                                            aria-label="Brand color hex code"
-                                            spellCheck={false}
-                                            className="min-h-11 w-32 px-3 py-2 bg-zinc-950 border border-zinc-700/80 rounded-xl text-white font-mono text-xs uppercase"
-                                        />
-                                        <div
-                                            className="h-9 px-3 rounded-xl flex items-center justify-center text-xs font-semibold text-white shadow"
-                                            style={{ backgroundColor: primaryColor }}
-                                        >
-                                            Preview CTA
+                                        <div>
+                                            <label htmlFor="sa-7" className={FIELD_LABEL}>Wi-Fi SSID</label>
+                                            <input id="sa-7" type="text" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} placeholder="CopperChimney_Guest" className={FIELD_INPUT} />
+                                        </div>
+                                        <div>
+                                            <label htmlFor="sa-8" className={FIELD_LABEL}>Wi-Fi password</label>
+                                            <input id="sa-8" type="text" value={wifiPassword} onChange={(e) => setWifiPassword(e.target.value)} placeholder="ButterChicken2026" className={`${FIELD_INPUT} font-mono`} />
+                                        </div>
+                                        <div className="md:col-span-2">
+                                            <label htmlFor="sa-9" className={FIELD_LABEL}>Google review URL</label>
+                                            <input id="sa-9" type="url" value={googleReviewUrl} onChange={(e) => setGoogleReviewUrl(e.target.value)} placeholder="https://g.page/r/example/review" className={FIELD_INPUT} />
                                         </div>
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                        {COLOR_PALETTE.map((pal) => (
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Right: Brand studio + submit */}
+                        <div className="p-5 lg:p-7 bg-zinc-950/50 flex flex-col gap-5 border-t lg:border-t-0 border-zinc-800">
+                            <div>
+                                <label htmlFor="sa-3" className={FIELD_LABEL}>
+                                    Brand color
+                                </label>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        id="sa-3"
+                                        type="color"
+                                        value={safeColor}
+                                        onChange={(e) => setPrimaryColor(e.target.value)}
+                                        aria-label="Pick brand color"
+                                        className={`size-11 rounded-lg border border-zinc-700 bg-zinc-950 cursor-pointer p-0.5 ${FOCUS}`}
+                                    />
+                                    <input
+                                        type="text"
+                                        value={primaryColor}
+                                        onChange={(e) => setPrimaryColor(e.target.value)}
+                                        placeholder="#EA580C"
+                                        aria-label="Brand color hex code"
+                                        spellCheck={false}
+                                        className={`${FIELD_INPUT} flex-1 font-mono uppercase`}
+                                    />
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1 mt-2">
+                                    {COLOR_PALETTE.map((pal) => {
+                                        const selected = safeColor.toLowerCase() === pal.hex.toLowerCase();
+                                        return (
                                             <button
                                                 key={pal.hex}
                                                 type="button"
                                                 onClick={() => setPrimaryColor(pal.hex)}
-                                                className="size-11 rounded-lg border border-zinc-700 hover:scale-105 transition cursor-pointer"
-                                                style={{ backgroundColor: pal.hex }}
+                                                className={`size-11 inline-flex items-center justify-center rounded-lg cursor-pointer ${FOCUS}`}
                                                 title={pal.label}
                                                 aria-label={`Use ${pal.label} (${pal.hex})`}
-                                            />
-                                        ))}
-                                    </div>
+                                                aria-pressed={selected}
+                                            >
+                                                <span
+                                                    className={`size-7 rounded-md border flex items-center justify-center ${
+                                                        selected ? 'border-white ring-2 ring-white/40' : 'border-zinc-600'
+                                                    }`}
+                                                    style={{ backgroundColor: pal.hex, color: getReadableForeground(pal.hex) }}
+                                                >
+                                                    {selected && <Check className="w-4 h-4" aria-hidden="true" />}
+                                                </span>
+                                            </button>
+                                        );
+                                    })}
                                 </div>
                             </div>
 
-                            <div>
-                                <div className="flex items-center justify-between mb-1.5">
-                                    <label htmlFor="sa-4" className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
-                                        Table Count: <span className="text-orange-400 font-mono">{tableCount}</span> (T1..T{tableCount})
-                                    </label>
-                                </div>
-                                <div className="space-y-2">
-                                    <input id="sa-4"
-                                        type="range"
-                                        min="1"
-                                        max="30"
-                                        value={tableCount}
-                                        onChange={(e) => setTableCount(Number(e.target.value))}
-                                        className="min-h-11 w-full accent-orange-500 cursor-pointer"
-                                    />
-                                    <div className="flex items-center justify-between text-xs text-zinc-400 font-mono">
-                                        <span>1 Table</span>
-                                        <span>8 Tables (Default)</span>
-                                        <span>30 Tables</span>
+                            {/* Live preview */}
+                            <div aria-label="Live brand preview" className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 space-y-3">
+                                <p className="text-xs font-medium text-zinc-300">Guest menu preview</p>
+                                <div className="flex items-center gap-3">
+                                    <span
+                                        className="w-10 h-10 rounded-lg flex items-center justify-center text-base font-bold shrink-0"
+                                        style={{ backgroundColor: safeColor, color: onBrand }}
+                                    >
+                                        {previewName.charAt(0).toUpperCase()}
+                                    </span>
+                                    <div className="min-w-0">
+                                        <p className="text-sm font-semibold text-white truncate">{previewName}</p>
+                                        <p className="text-xs text-zinc-400 truncate">
+                                            {selectedPreset?.label ?? 'Menu'} · {tableCount} tables
+                                        </p>
                                     </div>
                                 </div>
+                                <span
+                                    className="inline-flex items-center justify-center min-h-11 px-5 rounded-full text-sm font-semibold"
+                                    style={{ backgroundColor: safeColor, color: onBrand }}
+                                >
+                                    Add to Table Cart · ₹320
+                                </span>
+                                <p className="text-xs font-mono text-zinc-400 truncate">/r/{previewSlug}/t/T1</p>
                             </div>
-                        </div>
 
-                        {/* Expandable Advanced Fields */}
-                        <div className="border-t border-zinc-800/80 pt-4">
-                            <button
-                                type="button"
-                                onClick={() => setShowAdvanced(!showAdvanced)}
-                                className="min-h-11 flex items-center gap-2 text-xs font-medium text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
-                            >
-                                <Sliders className="w-3.5 h-3.5" />
-                                <span>Optional Tenant Settings (Wi-Fi, UPI, Reviews, Logo)</span>
-                                {showAdvanced ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                            </button>
+                            {/* Seed summary */}
+                            <ul className="text-xs text-zinc-300 space-y-1.5">
+                                <li className="flex justify-between gap-2">
+                                    <span>Menu items</span>
+                                    <span className="font-mono tabular-nums text-white">{selectedPreset?.items.length ?? 0}</span>
+                                </li>
+                                <li className="flex justify-between gap-2">
+                                    <span>Kitchen stations</span>
+                                    <span className="font-mono tabular-nums text-white">{selectedPreset?.stations.length ?? 0}</span>
+                                </li>
+                                <li className="flex justify-between gap-2">
+                                    <span>Staff PINs (Owner, Waiter, Kitchen)</span>
+                                    <span className="font-mono tabular-nums text-white">1111 · 2222 · 3333</span>
+                                </li>
+                            </ul>
 
-                            {showAdvanced && (
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4 animate-fadeIn">
-                                    <div>
-                                        <label htmlFor="sa-5" className="block text-xs text-zinc-400 mb-1">Logo URL (Optional)</label>
-                                        <input id="sa-5"
-                                            type="url"
-                                            value={logoUrl}
-                                            onChange={(e) => setLogoUrl(e.target.value)}
-                                            placeholder="https://example.com/logo.png"
-                                            className="min-h-11 w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-white text-xs"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label htmlFor="sa-6" className="block text-xs text-zinc-400 mb-1">UPI ID (Optional)</label>
-                                        <input id="sa-6"
-                                            type="text"
-                                            value={upiId}
-                                            onChange={(e) => setUpiId(e.target.value)}
-                                            placeholder="copperchimney@okhdfcbank"
-                                            className="min-h-11 w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-white text-xs font-mono"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label htmlFor="sa-7" className="block text-xs text-zinc-400 mb-1">Wi-Fi SSID</label>
-                                        <input id="sa-7"
-                                            type="text"
-                                            value={wifiSsid}
-                                            onChange={(e) => setWifiSsid(e.target.value)}
-                                            placeholder="CopperChimney_Guest"
-                                            className="min-h-11 w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-white text-xs"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label htmlFor="sa-8" className="block text-xs text-zinc-400 mb-1">Wi-Fi Password</label>
-                                        <input id="sa-8"
-                                            type="text"
-                                            value={wifiPassword}
-                                            onChange={(e) => setWifiPassword(e.target.value)}
-                                            placeholder="ButterChicken2026"
-                                            className="min-h-11 w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-white text-xs font-mono"
-                                        />
-                                    </div>
-                                    <div className="md:col-span-2">
-                                        <label htmlFor="sa-9" className="block text-xs text-zinc-400 mb-1">Google Review URL</label>
-                                        <input id="sa-9"
-                                            type="url"
-                                            value={googleReviewUrl}
-                                            onChange={(e) => setGoogleReviewUrl(e.target.value)}
-                                            placeholder="https://g.page/r/example/review"
-                                            className="min-h-11 w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-white text-xs"
-                                        />
-                                    </div>
-                                </div>
-                            )}
-                        </div>
-
-                        {/* Submit CTA */}
-                        <div className="flex items-center justify-end pt-2">
                             <button
                                 type="submit"
                                 disabled={isCreating}
-                                className="min-h-11 flex items-center gap-2 px-6 py-3 rounded-xl font-semibold text-sm text-white bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 active:scale-[0.99] transition shadow-lg shadow-orange-600/25 disabled:opacity-50 disabled:pointer-events-none cursor-pointer"
+                                className={`min-h-12 mt-auto flex items-center justify-center gap-2 px-5 py-3 rounded-lg font-semibold text-sm text-zinc-950 bg-orange-500 hover:bg-orange-400 active:scale-[0.99] transition disabled:opacity-60 disabled:pointer-events-none cursor-pointer ${FOCUS}`}
                             >
                                 {isCreating ? (
                                     <>
-                                        <div className="w-4 h-4 border-2 border-white/20 border-t-white rounded-full animate-spin" />
-                                        <span>Provisioning Demo Tenant (Cloning Preset)...</span>
+                                        <span className="w-4 h-4 border-2 border-zinc-950/30 border-t-zinc-950 rounded-full animate-spin" aria-hidden="true" />
+                                        <span>Provisioning tenant…</span>
                                     </>
                                 ) : (
                                     <>
-                                        <Sparkles className="w-4 h-4" />
-                                        <span>Generate Live Demo in 2 Minutes</span>
+                                        <Sparkles className="w-4 h-4" aria-hidden="true" />
+                                        <span>Generate live demo</span>
                                     </>
                                 )}
                             </button>
@@ -602,30 +704,31 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                     </form>
                 </section>
 
-                {/* Active Tenants List */}
-                <section className="space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                {/* Active Tenants Directory */}
+                <section aria-labelledby="tenants-heading" className="space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
                         <div>
-                            <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                                <Building2 className="w-5 h-5 text-zinc-400" />
-                                <span>Active Restaurant Tenants ({filteredRestaurants.length})</span>
+                            <h2 id="tenants-heading" className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
+                                Active Restaurant Tenants
+                                <span className="text-sm font-mono tabular-nums font-medium px-2 py-0.5 rounded-md bg-zinc-800 text-zinc-200">
+                                    {filteredRestaurants.length}
+                                </span>
                             </h2>
-                            <p className="text-xs text-zinc-400">
-                                Realtime status, one-click surface launcher, and live table QR codes.
+                            <p className="text-sm text-zinc-300 mt-1">
+                                Status, staff PINs, and one-click launch for every surface.
                             </p>
                         </div>
 
-                        {/* Search & Status Filter */}
                         <div className="flex items-center gap-2">
                             <div className="relative">
-                                <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                                <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                                 <input
                                     type="text"
                                     value={searchQuery}
                                     onChange={(e) => setSearchQuery(e.target.value)}
-                                    placeholder="Filter by name/slug…"
+                                    placeholder="Search name or slug"
                                     aria-label="Filter tenants by name or slug"
-                                    className="min-h-11 pl-8 pr-3 py-1.5 bg-zinc-900 border border-zinc-800 rounded-lg text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-orange-500"
+                                    className={`min-h-11 w-full sm:w-56 pl-9 pr-3 bg-zinc-900 border border-zinc-700 rounded-lg text-sm text-white placeholder:text-zinc-500 ${FOCUS}`}
                                 />
                             </div>
 
@@ -633,70 +736,97 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                                 aria-label="Filter tenants by status"
                                 value={filterStatus}
                                 onChange={(e) => setFilterStatus(e.target.value)}
-                                className="min-h-11 bg-zinc-900 border border-zinc-800 rounded-lg text-xs text-zinc-300 px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-orange-500 cursor-pointer"
+                                className={`min-h-11 bg-zinc-900 border border-zinc-700 rounded-lg text-sm text-zinc-200 px-3 cursor-pointer ${FOCUS}`}
                             >
-                                <option value="ALL">All Statuses</option>
-                                <option value="DEMO">DEMO</option>
-                                <option value="ACTIVE">ACTIVE</option>
-                                <option value="TRIAL">TRIAL</option>
-                                <option value="PAUSED">PAUSED</option>
+                                <option value="ALL">All statuses</option>
+                                <option value="DEMO">Demo</option>
+                                <option value="ACTIVE">Active</option>
+                                <option value="TRIAL">Trial</option>
+                                <option value="PAUSED">Paused</option>
                             </select>
                         </div>
                     </div>
 
-                    {/* Tenants Grid / Table */}
+                    {directoryError && (
+                        <div
+                            role="alert"
+                            className="p-3.5 bg-red-950/40 border border-red-800/70 rounded-lg text-red-100 text-sm flex items-center justify-between gap-3"
+                        >
+                            <div className="flex items-center gap-2 min-w-0">
+                                <AlertTriangle className="w-4 h-4 text-red-300 shrink-0" aria-hidden="true" />
+                                <span>{directoryError}</span>
+                            </div>
+                            <button
+                                onClick={() => setDirectoryError(null)}
+                                aria-label="Dismiss error"
+                                className={`min-w-11 min-h-11 inline-flex items-center justify-center rounded-lg text-red-200 hover:text-white hover:bg-red-900/40 cursor-pointer shrink-0 ${FOCUS}`}
+                            >
+                                <X className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                        </div>
+                    )}
+
                     {filteredRestaurants.length === 0 ? (
-                        <div className="bg-zinc-900/40 border border-zinc-800/80 rounded-2xl p-12 text-center text-zinc-400">
-                            <UtensilsCrossed className="w-10 h-10 mx-auto mb-3 text-zinc-400" />
-                            <p className="text-sm font-medium text-zinc-300">No restaurants found</p>
-                            <p className="text-xs text-zinc-400 mt-1">
-                                {restaurants.length === 0
-                                    ? 'Use the 2-Minute Pitch Cloner above to create your first demo tenant.'
-                                    : 'No tenants match your search filter.'}
+                        <div className="bg-zinc-900 border border-dashed border-zinc-700 rounded-xl p-12 text-center">
+                            <Store className="w-8 h-8 mx-auto mb-3 text-zinc-400" aria-hidden="true" />
+                            <p className="text-sm font-semibold text-white">
+                                {loadError ? 'Tenants could not be loaded' : restaurants.length === 0 ? 'No tenants yet' : 'No tenants match your filter'}
+                            </p>
+                            <p className="text-sm text-zinc-300 mt-1">
+                                {loadError
+                                    ? 'Resolve the database connection above, then retry.'
+                                    : restaurants.length === 0
+                                      ? 'Use the 2-Minute Pitch Cloner above to create your first demo tenant.'
+                                      : 'Clear the search or choose another status.'}
                             </p>
                         </div>
                     ) : (
-                        <div className="grid grid-cols-1 gap-4">
+                        <ul className="space-y-3">
                             {filteredRestaurants.map((restaurant) => {
                                 const remainingDays = getRemainingDays(restaurant.demo_expires_at);
+                                const tenantColor = sanitizeBrandColor(restaurant.primary_color);
+                                const tenantPins = staffPins[restaurant.id] || [];
+                                const statusStyle = STATUS_STYLES[restaurant.status];
+                                const guestPath = `/r/${restaurant.slug}/t/T1`;
+
+                                const launchers = [
+                                    { key: 'floor', label: 'Floor Map', icon: LayoutGrid, path: `/staff/${restaurant.slug}/floor` },
+                                    { key: 'kds', label: 'KDS', icon: ChefHat, path: `/staff/${restaurant.slug}/kds` },
+                                    { key: 'admin', label: 'Owner Admin', icon: Store, path: `/admin/${restaurant.slug}` },
+                                ];
 
                                 return (
-                                    <div
+                                    <li
                                         key={restaurant.id}
-                                        className="bg-zinc-900/80 border border-zinc-800/90 rounded-2xl p-5 hover:border-zinc-700/80 transition-all space-y-4"
+                                        className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 lg:p-5 space-y-4 hover:border-zinc-700 transition-colors"
                                     >
-                                        {/* Header Row: Info, Status, Delete */}
+                                        {/* Identity, status, delete */}
                                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                                            <div className="flex items-center gap-3">
+                                            <div className="flex items-center gap-3 min-w-0">
                                                 <div
-                                                    className="w-11 h-11 rounded-xl flex items-center justify-center font-bold text-white shadow-md text-base shrink-0"
-                                                    style={{ backgroundColor: restaurant.primary_color || '#EA580C' }}
+                                                    className="w-11 h-11 rounded-lg flex items-center justify-center font-bold text-base shrink-0 overflow-hidden"
+                                                    style={{ backgroundColor: tenantColor, color: getReadableForeground(tenantColor) }}
                                                 >
                                                     {restaurant.logo_url ? (
-                                                        <img
-                                                            src={restaurant.logo_url}
-                                                            alt={restaurant.name}
-                                                            className="w-full h-full object-cover rounded-xl"
-                                                        />
+                                                        // eslint-disable-next-line @next/next/no-img-element
+                                                        <img src={restaurant.logo_url} alt="" className="w-full h-full object-cover" />
                                                     ) : (
                                                         restaurant.name.charAt(0).toUpperCase()
                                                     )}
                                                 </div>
 
-                                                <div>
-                                                    <div className="flex items-center gap-2">
-                                                        <h3 className="text-base font-bold text-white">{restaurant.name}</h3>
-                                                        <span className="text-xs font-mono text-zinc-400">
-                                                            ({restaurant.slug})
-                                                        </span>
+                                                <div className="min-w-0">
+                                                    <div className="flex flex-wrap items-baseline gap-x-2">
+                                                        <h3 className="text-base font-semibold text-white truncate">{restaurant.name}</h3>
+                                                        <span className="text-xs font-mono text-zinc-400">/{restaurant.slug}</span>
                                                     </div>
-                                                    <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400 mt-0.5">
+                                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400 mt-0.5">
                                                         <span className="capitalize">
-                                                            {restaurant.cuisine_preset?.replace('-', ' ') || 'Custom Cuisine'}
+                                                            {restaurant.cuisine_preset?.replace(/-/g, ' ') || 'Custom cuisine'}
                                                         </span>
-                                                        <span>•</span>
-                                                        <span className="flex items-center gap-1">
-                                                            <Calendar className="w-3 h-3" />
+                                                        <span aria-hidden="true">·</span>
+                                                        <span className="tabular-nums">
+                                                            Created{' '}
                                                             {new Date(restaurant.created_at).toLocaleDateString('en-IN', {
                                                                 day: '2-digit',
                                                                 month: 'short',
@@ -705,14 +835,14 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                                                         </span>
                                                         {restaurant.status === 'DEMO' && remainingDays !== null && (
                                                             <>
-                                                                <span>•</span>
+                                                                <span aria-hidden="true">·</span>
                                                                 <span
-                                                                    className={`flex items-center gap-1 font-medium ${
-                                                                        remainingDays > 2 ? 'text-amber-400' : 'text-red-400'
+                                                                    className={`inline-flex items-center gap-1 font-medium tabular-nums ${
+                                                                        remainingDays > 2 ? 'text-amber-300' : 'text-red-300'
                                                                     }`}
                                                                 >
-                                                                    <Clock className="w-3 h-3" />
-                                                                    {remainingDays > 0 ? `${remainingDays}d demo left` : 'Demo Expired'}
+                                                                    <Clock className="w-3 h-3" aria-hidden="true" />
+                                                                    {remainingDays > 0 ? `${remainingDays}d demo left` : 'Demo expired'}
                                                                 </span>
                                                             </>
                                                         )}
@@ -720,184 +850,141 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                                                 </div>
                                             </div>
 
-                                            {/* Status Selector & Delete */}
                                             <div className="flex items-center gap-2 self-start sm:self-center">
-                                                <select
-                                                    aria-label={`Status for ${restaurant.name}`}
-                                                    value={restaurant.status}
-                                                    onChange={(e) =>
-                                                        handleStatusChange(restaurant.id, e.target.value as TenantStatus)
-                                                    }
-                                                    className={`min-h-11 text-xs font-semibold px-3 py-1.5 rounded-lg border cursor-pointer focus:outline-none ${
-                                                        restaurant.status === 'ACTIVE'
-                                                            ? 'bg-emerald-950/60 text-emerald-400 border-emerald-800'
-                                                            : restaurant.status === 'DEMO'
-                                                            ? 'bg-amber-950/60 text-amber-400 border-amber-800'
-                                                            : restaurant.status === 'TRIAL'
-                                                            ? 'bg-blue-950/60 text-blue-400 border-blue-800'
-                                                            : 'bg-zinc-800 text-zinc-400 border-zinc-700'
-                                                    }`}
-                                                >
-                                                    <option value="DEMO">DEMO</option>
-                                                    <option value="TRIAL">TRIAL</option>
-                                                    <option value="ACTIVE">ACTIVE</option>
-                                                    <option value="PAUSED">PAUSED</option>
-                                                </select>
+                                                <div className="relative">
+                                                    <span
+                                                        className={`absolute left-3 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full pointer-events-none ${statusStyle.dot}`}
+                                                        aria-hidden="true"
+                                                    />
+                                                    <select
+                                                        aria-label={`Status for ${restaurant.name}`}
+                                                        value={restaurant.status}
+                                                        disabled={isActionPending}
+                                                        onChange={(e) =>
+                                                            handleStatusChange(restaurant.id, e.target.value as TenantStatus)
+                                                        }
+                                                        className={`min-h-11 text-sm font-semibold pl-7 pr-3 rounded-lg border cursor-pointer disabled:opacity-60 ${FOCUS} ${statusStyle.select}`}
+                                                    >
+                                                        <option value="DEMO">Demo</option>
+                                                        <option value="TRIAL">Trial</option>
+                                                        <option value="ACTIVE">Active</option>
+                                                        <option value="PAUSED">Paused</option>
+                                                    </select>
+                                                </div>
 
                                                 <button
                                                     onClick={() => handleDelete(restaurant.id, restaurant.name)}
-                                                    className="min-w-11 min-h-11 p-1.5 text-zinc-400 hover:text-red-400 hover:bg-red-950/30 rounded-lg transition"
-                                                    title="Delete Tenant" aria-label="Delete Tenant"
+                                                    disabled={isActionPending}
+                                                    className={`min-w-11 min-h-11 inline-flex items-center justify-center text-zinc-400 hover:text-red-300 hover:bg-red-950/40 rounded-lg transition cursor-pointer disabled:opacity-50 ${FOCUS}`}
+                                                    title="Delete tenant"
+                                                    aria-label={`Delete ${restaurant.name}`}
                                                 >
-                                                    <Trash2 className="w-4 h-4" />
+                                                    <Trash2 className="w-4 h-4" aria-hidden="true" />
                                                 </button>
                                             </div>
                                         </div>
 
-                                        {/* Action Links Row (3 Surfaces + QR Modal) */}
-                                        <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-3 grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
-                                            {/* 1. Guest Web App */}
-                                            <div className="flex items-center justify-between p-2 rounded-lg bg-zinc-900/60 border border-zinc-800/60">
-                                                <div className="flex items-center gap-2 truncate">
-                                                    <Smartphone className="w-3.5 h-3.5 text-orange-400 shrink-0" />
-                                                    <span className="text-zinc-300 font-medium truncate">Guest App (T1)</span>
-                                                </div>
-                                                <div className="flex items-center gap-1 shrink-0 ml-2">
-                                                    <button
-                                                        onClick={() =>
-                                                            handleCopy(
-                                                                `/r/${restaurant.slug}/t/T1`,
-                                                                `guest-${restaurant.id}`
-                                                            )
-                                                        }
-                                                        className="min-w-11 min-h-11 p-1 hover:text-white text-zinc-400 rounded"
-                                                        title="Copy URL" aria-label="Copy URL"
+                                        {/* Staff PIN pills */}
+                                        <div className="flex flex-wrap items-center gap-2" aria-label={`Staff PINs for ${restaurant.name}`}>
+                                            {PIN_ROLES.map(({ role, label }) => {
+                                                const entry = tenantPins.find((p) => p.role === role);
+                                                return (
+                                                    <span
+                                                        key={role}
+                                                        className={`inline-flex items-center gap-2 pl-3 pr-1.5 h-9 rounded-full border text-xs ${
+                                                            entry && !entry.active
+                                                                ? 'bg-zinc-950 border-zinc-800 text-zinc-500'
+                                                                : 'bg-zinc-950 border-zinc-700 text-zinc-300'
+                                                        }`}
                                                     >
-                                                        {copiedKey === `guest-${restaurant.id}` ? (
-                                                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                                        ) : (
-                                                            <Copy className="w-3.5 h-3.5" />
-                                                        )}
-                                                    </button>
-                                                    <a
-                                                        href={`/r/${restaurant.slug}/t/T1`}
-                                                        target="_blank"
-                                                        rel="noreferrer"
-                                                        className="min-h-11 min-w-11 inline-flex items-center justify-center p-1 hover:text-white text-zinc-400 rounded"
-                                                        title="Open in new tab" aria-label="Open in new tab"
-                                                    >
-                                                        <ExternalLink className="w-3.5 h-3.5" />
-                                                    </a>
-                                                </div>
-                                            </div>
-
-                                            {/* 2. Floor / Waiter App */}
-                                            <div className="flex items-center justify-between p-2 rounded-lg bg-zinc-900/60 border border-zinc-800/60">
-                                                <div className="flex items-center gap-2 truncate">
-                                                    <ChefHat className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                                                    <div className="truncate">
-                                                        <span className="text-zinc-300 font-medium">Floor Staff</span>
-                                                        <span className="text-sm text-zinc-300 ml-1 font-mono tabular-nums">PIN: 2222</span>
-                                                    </div>
-                                                </div>
-                                                <div className="flex items-center gap-1 shrink-0 ml-2">
-                                                    <button
-                                                        onClick={() =>
-                                                            handleCopy(
-                                                                `/staff/${restaurant.slug}/floor`,
-                                                                `floor-${restaurant.id}`
-                                                            )
-                                                        }
-                                                        className="min-w-11 min-h-11 p-1 hover:text-white text-zinc-400 rounded"
-                                                        title="Copy URL" aria-label="Copy URL"
-                                                    >
-                                                        {copiedKey === `floor-${restaurant.id}` ? (
-                                                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                                        ) : (
-                                                            <Copy className="w-3.5 h-3.5" />
-                                                        )}
-                                                    </button>
-                                                    <a
-                                                        href={`/staff/${restaurant.slug}/floor`}
-                                                        target="_blank"
-                                                        rel="noreferrer"
-                                                        className="min-h-11 min-w-11 inline-flex items-center justify-center p-1 hover:text-white text-zinc-400 rounded"
-                                                        title="Open in new tab" aria-label="Open in new tab"
-                                                    >
-                                                        <ExternalLink className="w-3.5 h-3.5" />
-                                                    </a>
-                                                </div>
-                                            </div>
-
-                                            {/* 3. Kitchen Display (KDS) */}
-                                            <div className="flex items-center justify-between p-2 rounded-lg bg-zinc-900/60 border border-zinc-800/60">
-                                                <div className="flex items-center gap-2 truncate">
-                                                    <Flame className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                                    <div className="truncate">
-                                                        <span className="text-zinc-300 font-medium">Kitchen (KDS)</span>
-                                                        <span className="text-sm text-zinc-300 ml-1 font-mono tabular-nums">PIN: 3333</span>
-                                                    </div>
-                                                </div>
-                                                <div className="flex items-center gap-1 shrink-0 ml-2">
-                                                    <button
-                                                        onClick={() =>
-                                                            handleCopy(
-                                                                `/staff/${restaurant.slug}/kds`,
-                                                                `kds-${restaurant.id}`
-                                                            )
-                                                        }
-                                                        className="min-w-11 min-h-11 p-1 hover:text-white text-zinc-400 rounded"
-                                                        title="Copy URL" aria-label="Copy URL"
-                                                    >
-                                                        {copiedKey === `kds-${restaurant.id}` ? (
-                                                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                                        ) : (
-                                                            <Copy className="w-3.5 h-3.5" />
-                                                        )}
-                                                    </button>
-                                                    <a
-                                                        href={`/staff/${restaurant.slug}/kds`}
-                                                        target="_blank"
-                                                        rel="noreferrer"
-                                                        className="min-h-11 min-w-11 inline-flex items-center justify-center p-1 hover:text-white text-zinc-400 rounded"
-                                                        title="Open in new tab" aria-label="Open in new tab"
-                                                    >
-                                                        <ExternalLink className="w-3.5 h-3.5" />
-                                                    </a>
-                                                </div>
-                                            </div>
-
-                                            {/* 4. Table 1 QR Modal Trigger */}
-                                            <button
-                                                onClick={() =>
-                                                    setQrModalTenant({ restaurant, tableCode: 'T1' })
-                                                }
-                                                className="min-h-11 flex items-center justify-center gap-2 p-2 rounded-lg bg-orange-600/10 hover:bg-orange-600/20 text-orange-400 border border-orange-500/20 transition cursor-pointer font-medium"
-                                            >
-                                                <QrCode className="w-4 h-4" />
-                                                <span>Scan Table 1 QR</span>
-                                            </button>
+                                                        <span className="font-medium">{label}</span>
+                                                        <span
+                                                            className={`font-mono tabular-nums tracking-[0.15em] px-2 py-0.5 rounded-full text-sm font-semibold ${
+                                                                entry
+                                                                    ? entry.active
+                                                                        ? 'bg-zinc-800 text-white'
+                                                                        : 'bg-zinc-900 text-zinc-500 line-through'
+                                                                    : 'bg-zinc-900 text-zinc-500'
+                                                            }`}
+                                                        >
+                                                            {entry ? entry.pin : '····'}
+                                                        </span>
+                                                    </span>
+                                                );
+                                            })}
                                         </div>
-                                    </div>
+
+                                        {/* Surface launchers */}
+                                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                                            <button
+                                                onClick={() => setQrModalTenant({ restaurant, tableCode: 'T1' })}
+                                                className={`min-h-11 inline-flex items-center justify-center gap-2 px-3 rounded-lg text-sm font-semibold bg-orange-500 hover:bg-orange-400 text-zinc-950 transition cursor-pointer ${FOCUS}`}
+                                            >
+                                                <QrCode className="w-4 h-4" aria-hidden="true" />
+                                                <span>Guest QR</span>
+                                            </button>
+
+                                            {launchers.map((l) => {
+                                                const Icon = l.icon;
+                                                const key = `${l.key}-${restaurant.id}`;
+                                                return (
+                                                    <div key={l.key} className="flex rounded-lg border border-zinc-700 bg-zinc-950 overflow-hidden">
+                                                        <a
+                                                            href={l.path}
+                                                            target="_blank"
+                                                            rel="noreferrer"
+                                                            className={`min-h-11 flex-1 inline-flex items-center justify-center gap-2 px-2 text-sm font-medium text-zinc-100 hover:bg-zinc-800 transition ${FOCUS}`}
+                                                        >
+                                                            <Icon className="w-4 h-4 text-zinc-300" aria-hidden="true" />
+                                                            <span>{l.label}</span>
+                                                            <ExternalLink className="w-3 h-3 text-zinc-400" aria-hidden="true" />
+                                                        </a>
+                                                        <button
+                                                            onClick={() => handleCopy(l.path, key)}
+                                                            className={`min-w-11 min-h-11 inline-flex items-center justify-center border-l border-zinc-700 text-zinc-300 hover:text-white hover:bg-zinc-800 transition cursor-pointer ${FOCUS}`}
+                                                            aria-label={`Copy ${l.label} link for ${restaurant.name}`}
+                                                            title="Copy link"
+                                                        >
+                                                            {copiedKey === key ? (
+                                                                <Check className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                                                            ) : (
+                                                                <Copy className="w-4 h-4" aria-hidden="true" />
+                                                            )}
+                                                        </button>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                        <p className="sr-only">Guest link: {guestPath}</p>
+                                    </li>
                                 );
                             })}
-                        </div>
+                        </ul>
                     )}
                 </section>
             </main>
 
             {/* QR Code Preview Modal */}
             {qrModalTenant && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fadeIn">
-                    <div className="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-sm w-full p-6 text-center space-y-4 shadow-2xl relative">
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={`Table ${qrModalTenant.tableCode} QR for ${qrModalTenant.restaurant.name}`}
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 animate-fadeIn"
+                    onClick={(e) => {
+                        if (e.target === e.currentTarget) setQrModalTenant(null);
+                    }}
+                >
+                    <div className="bg-zinc-900 border border-zinc-800 rounded-xl max-w-sm w-full p-6 text-center space-y-4 shadow-2xl relative">
                         <button
                             onClick={() => setQrModalTenant(null)}
-                            className="min-h-11 absolute top-4 right-4 text-zinc-400 hover:text-white p-1"
+                            aria-label="Close QR preview"
+                            className={`min-w-11 min-h-11 absolute top-2 right-2 inline-flex items-center justify-center text-zinc-300 hover:text-white rounded-lg cursor-pointer ${FOCUS}`}
                         >
-                            <X className="w-5 h-5" />
+                            <X className="w-5 h-5" aria-hidden="true" />
                         </button>
 
-                        <div className="inline-flex p-3 rounded-2xl bg-white text-zinc-950 shadow-xl border-4 border-zinc-200">
+                        <div className="inline-flex p-3 rounded-xl bg-white">
                             <QRCodeSVG
                                 value={
                                     typeof window !== 'undefined'
@@ -911,30 +998,28 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                         </div>
 
                         <div>
-                            <div className="text-xs font-semibold uppercase tracking-wider text-orange-400 mb-0.5">
-                                Live Sales Pitch Standee
-                            </div>
                             <h3 className="text-xl font-bold text-white">{qrModalTenant.restaurant.name}</h3>
-                            <p className="text-sm font-semibold text-zinc-300 mt-1">
-                                Table: {qrModalTenant.tableCode}
-                            </p>
-                            <p className="text-xs text-zinc-400 mt-1">
-                                Scan with any smartphone camera to open the instant white-label guest menu.
+                            <p className="text-sm font-mono text-zinc-300 mt-1">Table {qrModalTenant.tableCode}</p>
+                            <p className="text-xs text-zinc-400 mt-2">
+                                Scan with any phone camera to open the white-label guest menu.
                             </p>
                         </div>
 
-                        {/* Wi-Fi Details if present */}
                         {qrModalTenant.restaurant.wifi_ssid && (
-                            <div className="p-2.5 rounded-xl bg-zinc-950 border border-zinc-800/80 text-xs text-zinc-300 flex items-center justify-center gap-2">
-                                <Wifi className="w-3.5 h-3.5 text-zinc-400" />
-                                <span>SSID: <strong>{qrModalTenant.restaurant.wifi_ssid}</strong></span>
+                            <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-300 flex items-center justify-center gap-2">
+                                <Wifi className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
+                                <span>
+                                    SSID: <strong>{qrModalTenant.restaurant.wifi_ssid}</strong>
+                                </span>
                                 {qrModalTenant.restaurant.wifi_password && (
-                                    <span>• Pass: <strong>{qrModalTenant.restaurant.wifi_password}</strong></span>
+                                    <span>
+                                        · Pass: <strong className="font-mono">{qrModalTenant.restaurant.wifi_password}</strong>
+                                    </span>
                                 )}
                             </div>
                         )}
 
-                        <div className="flex items-center gap-2 pt-2">
+                        <div className="flex items-center gap-2 pt-1">
                             <button
                                 onClick={() =>
                                     handleCopy(
@@ -942,16 +1027,16 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                                         'modal-qr'
                                     )
                                 }
-                                className="min-h-11 flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-white transition"
+                                className={`min-h-11 flex-1 inline-flex items-center justify-center gap-2 px-3 rounded-lg text-sm font-medium bg-zinc-800 hover:bg-zinc-700 text-white transition cursor-pointer ${FOCUS}`}
                             >
                                 {copiedKey === 'modal-qr' ? (
                                     <>
-                                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                        <span>Copied URL!</span>
+                                        <Check className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                                        <span>Copied</span>
                                     </>
                                 ) : (
                                     <>
-                                        <Copy className="w-3.5 h-3.5" />
+                                        <Copy className="w-4 h-4" aria-hidden="true" />
                                         <span>Copy URL</span>
                                     </>
                                 )}
@@ -961,10 +1046,10 @@ export function SuperAdminDashboard({ initialRestaurants }: SuperAdminDashboardP
                                 href={`/r/${qrModalTenant.restaurant.slug}/t/${qrModalTenant.tableCode}`}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="min-h-11 flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-medium bg-orange-600 hover:bg-orange-500 text-zinc-950 transition shadow"
+                                className={`min-h-11 flex-1 inline-flex items-center justify-center gap-2 px-3 rounded-lg text-sm font-semibold bg-orange-500 hover:bg-orange-400 text-zinc-950 transition ${FOCUS}`}
                             >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                                <span>Open Menu</span>
+                                <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                                <span>Open menu</span>
                             </a>
                         </div>
                     </div>
