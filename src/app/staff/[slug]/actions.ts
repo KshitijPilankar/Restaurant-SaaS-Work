@@ -505,9 +505,18 @@ export async function bumpOrderReady(
     return { success: true };
 }
 
+const ALREADY_SERVED_MESSAGE = 'Waiter has already marked this order as Served.';
+
+function describeUndoBlock(rawError: string | undefined, status?: string): string {
+    if (status === 'SERVED' || /moved to SERVED|already.*served/i.test(rawError || '')) {
+        return ALREADY_SERVED_MESSAGE;
+    }
+    return rawError || 'Cannot undo ready state.';
+}
+
 /**
- * 8. Undo Ready (5-Second KDS Accidental-Tap Protection)
- * Atomically reverts READY -> IN_KITCHEN if floor staff hasn't marked it SERVED yet.
+ * 8. Undo Ready (no time limit)
+ * Reverts READY -> IN_KITCHEN at any time, for as long as floor staff has not marked the order SERVED.
  */
 export async function revertOrderReady(
     restaurantId: string,
@@ -524,11 +533,14 @@ export async function revertOrderReady(
         });
         if (!rpcErr && rpcRes && typeof rpcRes === 'object') {
             const parsed = rpcRes as { success?: boolean; error?: string };
-            if (parsed.success === false) {
-                return { success: false, error: parsed.error || 'Cannot undo ready state.' };
-            }
             if (parsed.success === true) {
+                await revalidateTenantSurfaces(restaurantId, slug);
                 return { success: true };
+            }
+            // A database still on the old time-limited function reports "Undo window expired."; the
+            // status-guarded update below applies the timerless rule instead.
+            if (parsed.success === false && !/window expired/i.test(parsed.error || '')) {
+                return { success: false, error: describeUndoBlock(parsed.error) };
             }
         }
     } catch {
@@ -544,17 +556,25 @@ export async function revertOrderReady(
 
     if (!order) return { success: false, error: 'Order not found.' };
     if (order.status !== 'READY') {
-        return { success: false, error: `Order has already moved to ${order.status}.` };
+        return {
+            success: false,
+            error: describeUndoBlock(`Order has already moved to ${order.status}.`, order.status),
+        };
     }
 
-    const { error } = await supabaseAdmin
+    // Status-guarded: if the waiter marks it SERVED between the read and this write, no row changes.
+    const { data: reverted, error } = await supabaseAdmin
         .from('orders')
         .update({ status: 'IN_KITCHEN', ready_at: null })
         .eq('id', orderId)
         .eq('restaurant_id', restaurantId)
-        .eq('status', 'READY');
+        .eq('status', 'READY')
+        .select('id');
 
     if (error) return { success: false, error: error.message };
+    if (!reverted || reverted.length === 0) {
+        return { success: false, error: ALREADY_SERVED_MESSAGE };
+    }
 
     await supabaseAdmin
         .from('order_items')

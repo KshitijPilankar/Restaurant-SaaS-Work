@@ -49,7 +49,7 @@ CREATE TYPE payment_status AS ENUM ('PENDING', 'PAID', 'FAILED');
 
 ## 3. Atomic RPCs & Realtime Publication
 - `public.recompute_table_status(p_table_id UUID)`: Authoritative precedence-ordered table status state machine (`FREE`, `HELP`, `FOOD_READY`, `NEW_ORDER`, `COOKING`, `BILL`, `BILL_PAID`, `EATING`, `OCCUPIED`).
-- `public.undo_order_ready(p_restaurant_id UUID, p_order_id UUID)`: Atomic 20s-window revert from `READY` back to `IN_KITCHEN` (prevents race if waiter already marked `SERVED`).
+- `public.undo_order_ready(p_restaurant_id UUID, p_order_id UUID)`: Atomic revert from `READY` back to `IN_KITCHEN` with no time limit; blocked only once the waiter marks the order `SERVED` (see `20261207_undo_ready_no_timer.sql`).
 - `public.transfer_table_session(p_restaurant_id UUID, p_from_table_id UUID, p_to_table_id UUID)`: Atomic lock-ordered session, order, service request, and incident transfer to a `FREE` table.
 - Realtime enabled on: `tables`, `table_sessions`, `cart_items`, `orders`, `order_items`, `service_requests`, `dish_incidents`.
 - Full migration script: `supabase/migrations/20261205_dineos_ops_upgrades.sql`.

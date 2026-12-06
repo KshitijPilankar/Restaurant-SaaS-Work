@@ -1,7 +1,7 @@
 -- =============================================================================
 -- DineOS Operational Workflows Migration (2026-12-05)
 -- 1. Full Table & Order Lifecycle States (TEXT + CHECK constraints)
--- 2. KDS Hold/Wait & 5s Undo Ready RPC
+-- 2. KDS Hold/Wait & Undo Ready RPC
 -- 3. Dish Replacement / Remake & dish_incidents Audit System + Billing Sync
 -- 4. Atomic Shift / Transfer Table RPC + Concurrency Indexes
 -- =============================================================================
@@ -340,7 +340,7 @@ END;
 $$;
 
 -- -----------------------------------------------------------------------------
--- 7. Atomic KDS Undo Ready RPC (protects against waiter racing to SERVED)
+-- 7. Atomic KDS Undo Ready RPC (no time limit; only blocked once the waiter marks the order SERVED)
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.undo_order_ready(
     p_restaurant_id UUID,
@@ -363,12 +363,12 @@ BEGIN
         RETURN jsonb_build_object('success', false, 'error', 'Order not found.');
     END IF;
 
-    IF v_order.status <> 'READY' THEN
-        RETURN jsonb_build_object('success', false, 'error', 'Order has already moved to ' || v_order.status || '.');
+    IF v_order.status = 'SERVED' THEN
+        RETURN jsonb_build_object('success', false, 'error', 'Waiter has already marked this order as Served.');
     END IF;
 
-    IF v_order.ready_at IS NULL OR v_order.ready_at < NOW() - INTERVAL '20 seconds' THEN
-        RETURN jsonb_build_object('success', false, 'error', 'Undo window expired.');
+    IF v_order.status <> 'READY' THEN
+        RETURN jsonb_build_object('success', false, 'error', 'Order has already moved to ' || v_order.status || '.');
     END IF;
 
     UPDATE public.orders

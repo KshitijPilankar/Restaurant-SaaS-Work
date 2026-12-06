@@ -1,37 +1,28 @@
 'use client';
 
-import React, { useState, useTransition } from 'react';
-import { X, Plus, Minus, Flame, AlertCircle, Check, Clock, Star } from 'lucide-react';
-import { MenuItem, DishVariant, CartItem } from '@/types/database';
-import { addToSharedCart } from '@/app/r/[slug]/actions';
+import React, { useState } from 'react';
+import { X, Plus, Minus, Flame, Check, Clock, Star } from 'lucide-react';
+import { MenuItem, DishVariant } from '@/types/database';
+import type { OptimisticAddInput } from '@/lib/use-optimistic-cart';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 
 interface DishDetailDrawerProps {
     dish: MenuItem | null;
-    restaurantId: string;
-    sessionId: string;
-    guestId: string;
-    guestName: string;
     isOpen: boolean;
     onClose: () => void;
-    onItemAdded?: (cartItem?: CartItem) => void;
+    /** Updates the cart instantly and saves in the background; the drawer closes without waiting. */
+    onAdd: (input: OptimisticAddInput) => void;
 }
 
 export function DishDetailDrawer({
     dish,
-    restaurantId,
-    sessionId,
-    guestId,
-    guestName,
     isOpen,
     onClose,
-    onItemAdded,
+    onAdd,
 }: DishDetailDrawerProps) {
     const [selectedVariant, setSelectedVariant] = useState<DishVariant | null>(null);
     const [quantity, setQuantity] = useState(1);
     const [notes, setNotes] = useState('');
-    const [isPending, startTransition] = useTransition();
-    const [error, setError] = useState<string | null>(null);
 
     // Reset each time the drawer opens. The parent keeps `dish` after closing so the
     // sheet can finish its exit animation with its content intact.
@@ -41,7 +32,6 @@ export function DishDetailDrawer({
             setSelectedVariant(defaultVar);
             setQuantity(1);
             setNotes('');
-            setError(null);
         }
     }, [dish, isOpen]);
 
@@ -55,28 +45,14 @@ export function DishDetailDrawer({
     const hasAllergens = !!dish.allergens && dish.allergens.length > 0;
 
     const handleAddToCart = () => {
-        setError(null);
-
-        startTransition(async () => {
-            const res = await addToSharedCart({
-                restaurantId,
-                sessionId,
-                menuItemId: dish.id,
-                addedByGuestId: guestId,
-                addedByName: guestName,
-                variantName: selectedVariant?.name || null,
-                unitPrice,
-                quantity,
-                notes: notes.trim() || null,
-            });
-
-            if (res.success) {
-                onItemAdded?.(res.data?.cartItem);
-                onClose();
-            } else {
-                setError(res.error || 'Failed to add item to table cart.');
-            }
+        onAdd({
+            menuItemId: dish.id,
+            variantName: selectedVariant?.name || null,
+            unitPrice,
+            quantity,
+            notes: notes.trim() || null,
         });
+        onClose();
     };
 
     return (
@@ -229,16 +205,6 @@ export function DishDetailDrawer({
                         className="h-11 w-full rounded-xl border border-border bg-muted/40 px-3.5 text-base text-foreground outline-none transition placeholder:text-muted-foreground focus-visible:border-brand focus-visible:ring-2 focus-visible:ring-brand/30"
                     />
                 </div>
-
-                {error && (
-                    <div
-                        role="alert"
-                        className="flex items-center gap-2 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-700"
-                    >
-                        <AlertCircle aria-hidden="true" className="size-4 shrink-0" />
-                        <span>{error}</span>
-                    </div>
-                )}
             </div>
 
             {/* Sticky action bar */}
@@ -272,10 +238,9 @@ export function DishDetailDrawer({
                 <button
                     type="button"
                     onClick={handleAddToCart}
-                    disabled={isPending}
-                    className="flex h-12 flex-1 items-center justify-between rounded-xl bg-brand px-4 text-sm font-bold text-brand-foreground shadow-md transition-transform active:scale-[0.98] disabled:opacity-60"
+                    className="flex h-12 flex-1 items-center justify-between rounded-xl bg-brand px-4 text-sm font-bold text-brand-foreground shadow-md transition-transform active:scale-[0.98]"
                 >
-                    <span>{isPending ? 'Adding…' : 'Add to Table Cart'}</span>
+                    <span>Add to Table Cart</span>
                     <span className="font-mono tabular-nums">₹{totalPrice}</span>
                 </button>
             </div>

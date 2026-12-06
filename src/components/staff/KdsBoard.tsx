@@ -49,13 +49,6 @@ interface KdsBoardProps {
     staffName: string;
 }
 
-interface UndoBannerState {
-    orderId: string;
-    tableCode: string;
-    orderNumber: number;
-    secondsLeft: number;
-}
-
 export function KdsBoard({
     restaurant,
     stations,
@@ -77,7 +70,8 @@ export function KdsBoard({
     const [audioUnlocked, setAudioUnlocked] = useState(false);
     const [now, setNow] = useState<number>(Date.now());
     const [isActionPending, startActionTransition] = useTransition();
-    const [undoBanner, setUndoBanner] = useState<UndoBannerState | null>(null);
+    // Ticket awaiting the chef's second tap on "Order Ready for Pickup" (floor staff is only notified after it).
+    const [confirmReadyId, setConfirmReadyId] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
 
     const audioUnlockedRef = useRef(audioUnlocked);
@@ -88,21 +82,6 @@ export function KdsBoard({
         const interval = setInterval(() => setNow(Date.now()), 15000);
         return () => clearInterval(interval);
     }, []);
-
-    // 5-second countdown for the Undo Ready banner
-    useEffect(() => {
-        if (!undoBanner) return;
-        if (undoBanner.secondsLeft <= 0) {
-            setUndoBanner(null);
-            return;
-        }
-        const timer = window.setTimeout(() => {
-            setUndoBanner((prev) =>
-                prev ? (prev.secondsLeft <= 1 ? null : { ...prev, secondsLeft: prev.secondsLeft - 1 }) : null
-            );
-        }, 1000);
-        return () => window.clearTimeout(timer);
-    }, [undoBanner]);
 
     // Audio chime for new kitchen orders
     const playOrderChime = () => {
@@ -270,7 +249,7 @@ export function KdsBoard({
 
     const handleBumpReady = (order: OrderWithItems) => {
         setActionError(null);
-        const orderTable = tables.find((t) => t.id === order.table_id);
+        setConfirmReadyId(null);
 
         startActionTransition(async () => {
             const res = await bumpOrderReady(restaurant.id, order.id, restaurant.slug);
@@ -278,12 +257,6 @@ export function KdsBoard({
                 setOrders((prev) =>
                     prev.map((o) => (o.id === order.id ? { ...o, status: 'READY', ready_at: new Date().toISOString() } : o))
                 );
-                setUndoBanner({
-                    orderId: order.id,
-                    tableCode: orderTable?.table_code || 'Table',
-                    orderNumber: order.order_number || 1,
-                    secondsLeft: 5,
-                });
                 router.refresh();
             } else if (res.error) {
                 setActionError(res.error);
@@ -296,7 +269,6 @@ export function KdsBoard({
         startActionTransition(async () => {
             const res = await revertOrderReady(restaurant.id, orderId, restaurant.slug);
             if (res.success) {
-                setUndoBanner(null);
                 setOrders((prev) =>
                     prev.map((o) =>
                         o.id === orderId
@@ -315,8 +287,9 @@ export function KdsBoard({
                 );
                 router.refresh();
             } else {
-                setUndoBanner(null);
                 setActionError(res.error || 'Could not undo ready state.');
+                // The order may have moved on (e.g. served): pull the latest so the ticket reflects it.
+                router.refresh();
             }
         });
     };
@@ -500,43 +473,6 @@ export function KdsBoard({
                 </button>
             )}
 
-            {/* Immediate 5-Second Undo Ready Safety Toast (fixed so it is never scrolled out of reach) */}
-            {undoBanner && (
-                <div
-                    role="status"
-                    aria-live="polite"
-                    className="animate-slideUp fixed inset-x-3 bottom-3 z-50 mx-auto max-w-2xl overflow-hidden rounded-2xl border-2 border-emerald-400 bg-zinc-900 shadow-2xl shadow-black/60"
-                >
-                    <div className="flex items-center gap-3 p-3 sm:p-4">
-                        <CheckCircle2 aria-hidden="true" className="size-8 shrink-0 text-emerald-300" />
-                        <div className="min-w-0 flex-1">
-                            <p className="truncate text-lg font-bold text-white">
-                                <span className="font-mono tabular-nums">{undoBanner.tableCode}</span>
-                                <span aria-hidden="true"> · </span>
-                                <span className="font-mono tabular-nums">KOT #{undoBanner.orderNumber}</span>
-                            </p>
-                            <p className="text-base text-emerald-200">Marked Ready for Pickup</p>
-                        </div>
-                        <button
-                            type="button"
-                            onClick={() => handleUndoReady(undoBanner.orderId)}
-                            disabled={isActionPending}
-                            className="inline-flex min-h-14 shrink-0 items-center gap-2 rounded-xl bg-amber-400 px-5 text-lg font-extrabold text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] disabled:opacity-60"
-                        >
-                            <RotateCcw aria-hidden="true" className="size-5" />
-                            <span>Undo</span>
-                            <span className="font-mono tabular-nums">{undoBanner.secondsLeft}s</span>
-                        </button>
-                    </div>
-                    <div className="h-1.5 bg-zinc-800" aria-hidden="true">
-                        <div
-                            key={undoBanner.orderId}
-                            className="animate-countdown h-full origin-left bg-amber-400"
-                        />
-                    </div>
-                </div>
-            )}
-
             {actionError && (
                 <div
                     role="alert"
@@ -589,7 +525,7 @@ export function KdsBoard({
             </nav>
 
             {/* Ticket board */}
-            <main className={`mx-auto w-full max-w-[1800px] flex-1 px-4 pt-6 lg:px-8 ${undoBanner ? 'pb-32' : 'pb-6'}`}>
+            <main className="mx-auto w-full max-w-[1800px] flex-1 px-4 pt-6 pb-6 lg:px-8">
                 {kitchenOrders.length === 0 ? (
                     <div className="flex h-96 flex-col items-center justify-center space-y-3 text-center">
                         <div className="flex size-20 items-center justify-center rounded-2xl border border-border bg-card text-zinc-500">
@@ -771,7 +707,7 @@ export function KdsBoard({
                                         })}
                                     </ul>
 
-                                    {/* Ticket Action Footer: Hold / Wait + Order Ready for Pickup + Undo Ready */}
+                                    {/* Ticket Action Footer: Order Ready (2-step confirm) / Hold / Resume / Undo Ready (no time limit) */}
                                     <div className="mt-auto flex flex-col gap-2">
                                         {isOrderReady ? (
                                             <div className="flex items-center gap-2">
@@ -800,27 +736,59 @@ export function KdsBoard({
                                                 <span>Resume Cooking</span>
                                             </button>
                                         ) : (
-                                            <div className="flex flex-col gap-2">
-                                                {/* Primary action gets the full ticket width so its label never truncates. */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleBumpReady(order)}
-                                                    disabled={isActionPending}
-                                                    className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 text-xl font-extrabold text-white transition-colors hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-60"
+                                            confirmReadyId === order.id ? (
+                                                <div
+                                                    role="group"
+                                                    aria-label="Confirm ready for pickup"
+                                                    className="flex flex-col gap-2 rounded-xl border-2 border-emerald-400 bg-emerald-950/50 p-3"
                                                 >
-                                                    <CheckCircle2 aria-hidden="true" className="size-6 shrink-0" />
-                                                    <span>Order Ready for Pickup</span>
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleHoldOrder(order.id)}
-                                                    disabled={isActionPending}
-                                                    className="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-xl border-2 border-amber-400/70 bg-amber-950/60 px-4 text-lg font-bold text-amber-100 transition-colors hover:bg-amber-900/70 active:scale-[0.98] disabled:opacity-60"
-                                                >
-                                                    <PauseCircle aria-hidden="true" className="size-6" />
-                                                    <span>Hold / Wait</span>
-                                                </button>
-                                            </div>
+                                                    <p className="text-center text-lg font-extrabold text-emerald-100">
+                                                        Confirm Ready for Pickup?
+                                                    </p>
+                                                    <p className="text-center text-base text-emerald-200">
+                                                        Floor staff will be notified right away.
+                                                    </p>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleBumpReady(order)}
+                                                        disabled={isActionPending}
+                                                        className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-xl font-extrabold text-white transition-colors hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60"
+                                                    >
+                                                        <CheckCircle2 aria-hidden="true" className="size-6 shrink-0" />
+                                                        <span>Yes, Notify Floor</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setConfirmReadyId(null)}
+                                                        disabled={isActionPending}
+                                                        className="flex min-h-14 w-full items-center justify-center rounded-xl border-2 border-zinc-500 bg-zinc-800 px-4 text-lg font-bold text-zinc-100 transition-colors hover:bg-zinc-700 active:scale-[0.98] disabled:opacity-60"
+                                                    >
+                                                        Cancel
+                                                    </button>
+                                                </div>
+                                            ) : (
+                                                <div className="flex flex-col gap-2">
+                                                    {/* Primary action gets the full ticket width so its label never truncates. */}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setConfirmReadyId(order.id)}
+                                                        disabled={isActionPending}
+                                                        className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 text-xl font-extrabold text-white transition-colors hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-60"
+                                                    >
+                                                        <CheckCircle2 aria-hidden="true" className="size-6 shrink-0" />
+                                                        <span>Order Ready for Pickup</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleHoldOrder(order.id)}
+                                                        disabled={isActionPending}
+                                                        className="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-xl border-2 border-amber-400/70 bg-amber-950/60 px-4 text-lg font-bold text-amber-100 transition-colors hover:bg-amber-900/70 active:scale-[0.98] disabled:opacity-60"
+                                                    >
+                                                        <PauseCircle aria-hidden="true" className="size-6" />
+                                                        <span>Hold / Wait</span>
+                                                    </button>
+                                                </div>
+                                            )
                                         )}
                                     </div>
                                 </li>

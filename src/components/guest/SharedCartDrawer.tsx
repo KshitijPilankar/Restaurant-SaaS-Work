@@ -3,7 +3,8 @@
 import React, { useTransition } from 'react';
 import { X, Plus, Minus, Trash2, ShoppingBag, ArrowRight, AlertCircle, Utensils } from 'lucide-react';
 import { CartItem, Restaurant, RestaurantTable, MenuItem } from '@/types/database';
-import { addToSharedCart, updateCartItemQuantity, placeSharedOrder } from '@/app/r/[slug]/actions';
+import { placeSharedOrder } from '@/app/r/[slug]/actions';
+import type { OptimisticAddInput } from '@/lib/use-optimistic-cart';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 
 interface SharedCartDrawerProps {
@@ -16,6 +17,11 @@ interface SharedCartDrawerProps {
     currentGuestName: string;
     isOpen: boolean;
     onClose: () => void;
+    /** Instant local change + background save (rolled back with a toast if the save fails). */
+    onChangeQuantity: (item: CartItem, delta: number) => void;
+    onQuickAdd: (input: OptimisticAddInput) => void;
+    /** Resolves when every pending cart save has landed, so the order never misses a just-tapped item. */
+    waitForCartSync: () => Promise<void>;
     onOrderPlaced: (orderId: string) => void;
     /** Server says the cart is empty although the drawer shows items: the browser's copy is stale. */
     onCartOutOfSync?: () => void;
@@ -31,10 +37,12 @@ export function SharedCartDrawer({
     currentGuestName,
     isOpen,
     onClose,
+    onChangeQuantity,
+    onQuickAdd,
+    waitForCartSync,
     onOrderPlaced,
     onCartOutOfSync,
 }: SharedCartDrawerProps) {
-    const [isUpdating, startUpdateTransition] = useTransition();
     const [isPlacing, startPlaceTransition] = useTransition();
     const [error, setError] = React.useState<string | null>(null);
 
@@ -47,15 +55,10 @@ export function SharedCartDrawer({
     const taxAmount = Math.round((subtotal * taxRate) / 100);
     const grandTotal = subtotal + taxAmount;
 
-    const handleQuantityChange = (cartItemId: string, newQty: number) => {
-        startUpdateTransition(async () => {
-            await updateCartItemQuantity(restaurant.id, sessionId, cartItemId, newQty);
-        });
-    };
-
     const handlePlaceOrder = () => {
         setError(null);
         startPlaceTransition(async () => {
+            await waitForCartSync();
             const res = await placeSharedOrder(
                 restaurant.id,
                 table.id,
@@ -76,23 +79,16 @@ export function SharedCartDrawer({
         });
     };
 
-    // Quick Add puts one of a suggested dish into the shared cart. It uses the same add action as
-    // the dish drawer (a menu item id is not a cart row id), with the dish's default portion.
+    // Quick Add puts one of a suggested dish into the shared cart with the dish's default portion.
     const handleQuickAdd = (dish: MenuItem) => {
         setError(null);
-        startUpdateTransition(async () => {
-            const res = await addToSharedCart({
-                restaurantId: restaurant.id,
-                sessionId,
-                menuItemId: dish.id,
-                addedByGuestId: currentGuestId,
-                addedByName: currentGuestName,
-                variantName: dish.variants && dish.variants.length > 0 ? dish.variants[0].name : null,
-                quantity: 1,
-            });
-            if (!res.success) {
-                setError(res.error || 'Could not add that dish. Please try again.');
-            }
+        const defaultVariant = dish.variants && dish.variants.length > 0 ? dish.variants[0] : null;
+        onQuickAdd({
+            menuItemId: dish.id,
+            variantName: defaultVariant?.name ?? null,
+            unitPrice: Number(dish.base_price) + (defaultVariant ? Number(defaultVariant.price_delta) || 0 : 0),
+            quantity: 1,
+            notes: null,
         });
     };
 
@@ -180,9 +176,8 @@ export function SharedCartDrawer({
                                     <div className="flex shrink-0 items-center rounded-xl border border-border bg-muted/50 p-0.5">
                                         <button
                                             type="button"
-                                            onClick={() => handleQuantityChange(item.id, item.quantity - 1)}
-                                            disabled={isUpdating}
-                                            className="flex size-11 items-center justify-center rounded-lg text-foreground transition hover:bg-card active:scale-90 disabled:opacity-50"
+                                            onClick={() => onChangeQuantity(item, -1)}
+                                            className="flex size-11 items-center justify-center rounded-lg text-foreground transition hover:bg-card active:scale-90"
                                             aria-label={
                                                 item.quantity === 1 ? `Remove ${dishName} from cart` : `Decrease ${dishName} quantity`
                                             }
@@ -198,9 +193,8 @@ export function SharedCartDrawer({
                                         </span>
                                         <button
                                             type="button"
-                                            onClick={() => handleQuantityChange(item.id, item.quantity + 1)}
-                                            disabled={isUpdating}
-                                            className="flex size-11 items-center justify-center rounded-lg text-foreground transition hover:bg-card active:scale-90 disabled:opacity-50"
+                                            onClick={() => onChangeQuantity(item, 1)}
+                                            className="flex size-11 items-center justify-center rounded-lg text-foreground transition hover:bg-card active:scale-90"
                                             aria-label={`Increase ${dishName} quantity`}
                                         >
                                             <Plus aria-hidden="true" className="size-4" />
@@ -233,7 +227,6 @@ export function SharedCartDrawer({
                                     <button
                                         type="button"
                                         onClick={() => handleQuickAdd(up)}
-                                        disabled={isUpdating}
                                         aria-label={`Quick add ${up.name}`}
                                         className="inline-flex min-h-11 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2.5 text-sm font-semibold text-foreground shadow-2xs transition hover:bg-muted active:scale-95 disabled:opacity-50"
                                     >

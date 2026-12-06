@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, AlertCircle } from 'lucide-react';
 import {
     Restaurant,
     RestaurantTable,
@@ -16,6 +16,7 @@ import {
 } from '@/types/database';
 import { createClient } from '@/lib/supabase/client';
 import { useLiveRefresh } from '@/lib/use-live-refresh';
+import { useOptimisticCart, reconcileServerCartItem } from '@/lib/use-optimistic-cart';
 import { GuestHeader } from '@/components/guest/GuestHeader';
 import { TableJoinModal } from '@/components/guest/TableJoinModal';
 import { MenuExplorer } from '@/components/guest/MenuExplorer';
@@ -64,6 +65,24 @@ export function GuestAppShell({
         restaurantId: restaurant.id,
         tables: ['orders', 'tables', 'table_sessions'],
     });
+    const [toast, setToast] = useState<string | null>(null);
+    const showToast = useCallback((message: string) => setToast(message), []);
+    useEffect(() => {
+        if (!toast) return;
+        const t = window.setTimeout(() => setToast(null), 4500);
+        return () => window.clearTimeout(t);
+    }, [toast]);
+
+    const cart = useOptimisticCart({
+        restaurantId: restaurant.id,
+        sessionId: session?.id || '',
+        guestId: currentGuestId || '',
+        guestName: currentGuestName || '',
+        setCartItems,
+        onError: showToast,
+    });
+    const isCartBusy = cart.isBusy;
+
     const [prevInit, setPrevInit] = useState({ initialOrders, initialCart, initialSession });
     if (
         prevInit.initialOrders !== initialOrders ||
@@ -72,7 +91,9 @@ export function GuestAppShell({
     ) {
         setPrevInit({ initialOrders, initialCart, initialSession });
         setOrders(initialOrders);
-        setCartItems(initialCart);
+        // A refresh that started before an in-flight cart save would overwrite the optimistic cart with stale
+        // rows. Keep local cart state while saves are pending; Realtime keeps it consistent afterwards.
+        if (!isCartBusy()) setCartItems(initialCart);
         // Never adopt a null session from a refresh (a refresh that started before the guest joined would
         // wipe the session); closure of a session is handled by the effect below and the Realtime handler.
         if (initialSession) setSession(initialSession);
@@ -209,12 +230,12 @@ export function GuestAppShell({
                     if (payload.eventType === 'INSERT') {
                         const newItem = payload.new as CartItem;
                         if (!activeSessionId || newItem.session_id === activeSessionId) {
-                            setCartItems((prev) => {
-                                if (prev.some((c) => c.id === newItem.id)) return prev;
-                                return [...prev, newItem];
-                            });
+                            setCartItems((prev) => reconcileServerCartItem(prev, newItem));
                         }
                     } else if (payload.eventType === 'UPDATE') {
+                        // Our own saves echo back through here; while any are in flight the local quantity is
+                        // newer than the row, so applying it would make the count jump backwards.
+                        if (isCartBusy()) return;
                         const updated = payload.new as CartItem;
                         setCartItems((prev) =>
                             prev.map((c) => (c.id === updated.id ? updated : c))
@@ -342,7 +363,7 @@ export function GuestAppShell({
             retryTimers.forEach((t) => window.clearTimeout(t));
             supabase.removeChannel(channel);
         };
-    }, [restaurant.id, restaurant.slug, router, session?.id, storageKey, table.active_session_id, table.id]);
+    }, [restaurant.id, restaurant.slug, router, session?.id, storageKey, table.active_session_id, table.id, isCartBusy]);
 
     // Cart calculations
     const cartCount = useMemo(() => {
@@ -464,22 +485,9 @@ export function GuestAppShell({
                 {/* Customization Drawer */}
                 <DishDetailDrawer
                     dish={selectedDish}
-                    restaurantId={restaurant.id}
-                    sessionId={session?.id || ''}
-                    guestId={currentGuestId || ''}
-                    guestName={currentGuestName || ''}
                     isOpen={isDishOpen}
                     onClose={() => setIsDishOpen(false)}
-                    onItemAdded={(addedItem) => {
-                        if (!addedItem) return;
-                        setCartItems((prev) => {
-                            const exists = prev.some((c) => c.id === addedItem.id);
-                            if (exists) {
-                                return prev.map((c) => (c.id === addedItem.id ? addedItem : c));
-                            }
-                            return [...prev, addedItem];
-                        });
-                    }}
+                    onAdd={cart.addItem}
                 />
 
                 {/* Shared Cart Drawer */}
@@ -494,6 +502,9 @@ export function GuestAppShell({
                         currentGuestName={currentGuestName}
                         isOpen={isCartOpen}
                         onClose={() => setIsCartOpen(false)}
+                        onChangeQuantity={cart.changeQuantity}
+                        onQuickAdd={cart.addItem}
+                        waitForCartSync={cart.flush}
                         onOrderPlaced={() => {
                             // The server cleared the cart rows it ordered: mirror that locally right away,
                             // open the tracker, and pull the new order + table status.
@@ -529,6 +540,19 @@ export function GuestAppShell({
                         isOpen={isBillOpen}
                         onClose={() => setIsBillOpen(false)}
                     />
+                )}
+
+                {/* Background-save failure notice (the optimistic change has already been rolled back) */}
+                {toast && (
+                    <div
+                        role="alert"
+                        className="animate-slideUp pointer-events-none fixed inset-x-0 bottom-24 z-50 mx-auto flex max-w-[440px] justify-center px-4"
+                    >
+                        <p className="pointer-events-auto flex items-center gap-2 rounded-xl border border-red-500/30 bg-zinc-900 px-4 py-3 text-sm font-semibold text-white shadow-xl">
+                            <AlertCircle aria-hidden="true" className="size-4 shrink-0 text-red-400" />
+                            <span>{toast}</span>
+                        </p>
+                    </div>
                 )}
 
                 {/* Table Join Modal */}

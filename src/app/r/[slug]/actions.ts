@@ -245,20 +245,25 @@ export async function addToSharedCart(input: {
     const variantName = input.variantName?.trim() || null;
     const notes = input.notes?.trim() || null;
 
-    // 1. Resolve the authoritative active session for this table (same resolver as placeSharedOrder)
-    const resolved = await resolveAuthoritativeSession(input.restaurantId, input.sessionId);
+    // 1 + 2. Resolve the authoritative session and the dish in parallel (independent reads; this action runs
+    // in the background of an optimistic UI, so it must stay as short as possible). It deliberately does not
+    // revalidate any route: the guest screen owns the cart state and Realtime syncs other diners.
+    const [resolved, menuRes] = await Promise.all([
+        resolveAuthoritativeSession(input.restaurantId, input.sessionId),
+        supabaseAdmin
+            .from('menu_items')
+            .select('id, base_price, variants, is_available')
+            .eq('id', input.menuItemId)
+            .eq('restaurant_id', input.restaurantId)
+            .maybeSingle(),
+    ]);
     if (!resolved) {
         return { success: false, error: 'Table session is closed or invalid.' };
     }
     const sessionId = resolved.sessionId;
 
-    // 2. Authoritative Server-side Price Resolution (prevent client price tampering)
-    const { data: menuItem, error: menuErr } = await supabaseAdmin
-        .from('menu_items')
-        .select('id, base_price, variants, is_available')
-        .eq('id', input.menuItemId)
-        .eq('restaurant_id', input.restaurantId)
-        .maybeSingle();
+    // Authoritative server-side price resolution (prevents client price tampering)
+    const { data: menuItem, error: menuErr } = menuRes;
 
     if (menuErr || !menuItem) {
         return { success: false, error: 'Menu item not found.' };
