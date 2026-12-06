@@ -614,7 +614,10 @@ export function KdsBoard({
                                 return item.station_id === activeStationId;
                             });
 
-                            if (relevantItems.length === 0) return null;
+                            // A station filter hides tickets with nothing for that station. Under "All Stations"
+                            // a ticket must always render (even before its items have synced) so the board
+                            // never disagrees with the "Active Tickets" count.
+                            if (relevantItems.length === 0 && activeStationId !== 'ALL') return null;
 
                             const activeItems = relevantItems.filter(
                                 (i) => !i.is_voided && i.prep_status !== 'VOIDED' && i.prep_status !== 'REPLACED'
@@ -702,6 +705,9 @@ export function KdsBoard({
 
                                     {/* Items */}
                                     <ul className="divide-y divide-zinc-800 rounded-2xl border border-zinc-800 bg-background">
+                                        {relevantItems.length === 0 && (
+                                            <li className="px-3 py-4 text-base text-zinc-400">Loading items…</li>
+                                        )}
                                         {relevantItems.map((item) => {
                                             const isVoided =
                                                 Boolean(item.is_voided) ||
@@ -794,24 +800,25 @@ export function KdsBoard({
                                                 <span>Resume Cooking</span>
                                             </button>
                                         ) : (
-                                            <div className="flex flex-col gap-2 min-[420px]:flex-row min-[420px]:items-center">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleHoldOrder(order.id)}
-                                                    disabled={isActionPending}
-                                                    className="inline-flex min-h-16 items-center justify-center gap-2 rounded-xl border-2 border-amber-400/70 min-[420px]:shrink-0 bg-amber-950/60 px-5 text-lg font-bold text-amber-100 transition-colors hover:bg-amber-900/70 active:scale-[0.98] disabled:opacity-60"
-                                                >
-                                                    <PauseCircle aria-hidden="true" className="size-6" />
-                                                    <span>Hold / Wait</span>
-                                                </button>
+                                            <div className="flex flex-col gap-2">
+                                                {/* Primary action gets the full ticket width so its label never truncates. */}
                                                 <button
                                                     type="button"
                                                     onClick={() => handleBumpReady(order)}
                                                     disabled={isActionPending}
-                                                    className="flex min-h-16 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-3 text-lg font-bold text-white transition-colors hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-60"
+                                                    className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 text-xl font-extrabold text-white transition-colors hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-60"
                                                 >
                                                     <CheckCircle2 aria-hidden="true" className="size-6 shrink-0" />
-                                                    <span className="min-[420px]:truncate">Order Ready for Pickup</span>
+                                                    <span>Order Ready for Pickup</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleHoldOrder(order.id)}
+                                                    disabled={isActionPending}
+                                                    className="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-xl border-2 border-amber-400/70 bg-amber-950/60 px-4 text-lg font-bold text-amber-100 transition-colors hover:bg-amber-900/70 active:scale-[0.98] disabled:opacity-60"
+                                                >
+                                                    <PauseCircle aria-hidden="true" className="size-6" />
+                                                    <span>Hold / Wait</span>
                                                 </button>
                                             </div>
                                         )}

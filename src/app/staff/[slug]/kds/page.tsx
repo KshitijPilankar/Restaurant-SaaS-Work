@@ -12,6 +12,9 @@ import { getStaffSession } from '@/app/staff/[slug]/actions';
 import { StaffPinGate } from '@/components/staff/StaffPinGate';
 import { KdsBoard } from '@/components/staff/KdsBoard';
 
+// Always render from live data: approved orders must show on the KDS immediately.
+export const dynamic = 'force-dynamic';
+
 interface KdsPageProps {
     params: Promise<{ slug: string }>;
 }
