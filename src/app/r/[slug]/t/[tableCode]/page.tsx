@@ -12,6 +12,7 @@ import {
     OrderItem,
 } from '@/types/database';
 import { GuestAppShell } from '@/components/guest/GuestAppShell';
+import { sanitizeTableSession } from '@/lib/host-pin';
 
 interface TablePageProps {
     params: Promise<{ slug: string; tableCode: string }>;
@@ -104,7 +105,7 @@ export default async function GuestTablePage({ params }: TablePageProps) {
             .maybeSingle();
 
         if (activeSess) {
-            initialSession = activeSess as TableSession;
+            initialSession = sanitizeTableSession(activeSess as Record<string, unknown>);
 
             const [cartRes, ordersRes] = await Promise.all([
                 supabaseAdmin

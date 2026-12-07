@@ -11,3 +11,23 @@ ALTER TABLE public.table_sessions
 
 CREATE INDEX IF NOT EXISTS idx_table_sessions_host_mode
   ON public.table_sessions (id, host_mode_active);
+
+-- Ensure table_sessions is in supabase_realtime publication for live HOST_MODE_UPDATED sync
+DO $$
+BEGIN
+    BEGIN
+        ALTER PUBLICATION supabase_realtime ADD TABLE public.table_sessions;
+    EXCEPTION
+        WHEN duplicate_object THEN NULL;
+    END;
+END $$;
+
+-- Ensure table_sessions is in supabase_realtime publication for live HOST_MODE_UPDATED sync
+DO $$
+BEGIN
+    BEGIN
+        ALTER PUBLICATION supabase_realtime ADD TABLE public.table_sessions;
+    EXCEPTION
+        WHEN duplicate_object THEN NULL;
+    END;
+END $$;

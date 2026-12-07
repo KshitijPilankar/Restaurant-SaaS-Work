@@ -6,8 +6,11 @@ import {
     CartItem,
     RequestType,
     ServiceRequestMetadata,
+    TableSession,
+    HostModeType,
 } from '@/types/database';
 import { recomputeTableStatus, updateTableStatusSafe, revalidateTenantSurfaces } from '@/lib/table-lifecycle';
+import { hashHostPin, verifyHostPinHash, sanitizeTableSession } from '@/lib/host-pin';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -20,6 +23,21 @@ export interface JoinSessionResult {
     guestId: string;
     guestName: string;
     guests: TableGuest[];
+    session?: TableSession;
+}
+
+async function broadcastHostModeUpdated(sessionId: string, session: TableSession) {
+    try {
+        const ch = supabaseAdmin.channel(`room:session:${sessionId}`);
+        await ch.send({
+            type: 'broadcast',
+            event: 'HOST_MODE_UPDATED',
+            payload: { session },
+        });
+        await supabaseAdmin.removeChannel(ch);
+    } catch {
+        // postgres_changes on table_sessions also delivers the update
+    }
 }
 
 interface ResolvedSession {
@@ -139,7 +157,7 @@ export async function joinOrCreateTableSession(
             );
 
             if (existingGuest) {
-                // Reconnect existing guest identity
+                // Reconnect existing guest identity (never expose host_pin_hash)
                 return {
                     success: true,
                     data: {
@@ -147,6 +165,7 @@ export async function joinOrCreateTableSession(
                         guestId: existingGuest.guest_id,
                         guestName: existingGuest.name,
                         guests: currentGuests,
+                        session: sanitizeTableSession(existingSession as Record<string, unknown>),
                     },
                 };
             }
@@ -156,11 +175,13 @@ export async function joinOrCreateTableSession(
                 { guest_id: newGuestId, name: trimmedName },
             ];
 
-            const { error: updateErr } = await supabaseAdmin
+            const { data: updatedSessRow, error: updateErr } = await supabaseAdmin
                 .from('table_sessions')
                 .update({ guests: updatedGuests })
                 .eq('id', existingSession.id)
-                .eq('restaurant_id', restaurantId);
+                .eq('restaurant_id', restaurantId)
+                .select('*')
+                .single();
 
             if (updateErr) {
                 return { success: false, error: 'Failed to join table session.' };
@@ -177,6 +198,9 @@ export async function joinOrCreateTableSession(
                     guestId: newGuestId,
                     guestName: trimmedName,
                     guests: updatedGuests,
+                    session: sanitizeTableSession(
+                        (updatedSessRow || { ...existingSession, guests: updatedGuests }) as Record<string, unknown>
+                    ),
                 },
             };
         }
@@ -186,7 +210,7 @@ export async function joinOrCreateTableSession(
     const newSessionId = crypto.randomUUID();
     const initialGuests: TableGuest[] = [{ guest_id: newGuestId, name: trimmedName }];
 
-    const { error: sessionInsertErr } = await supabaseAdmin
+    const { data: insertedSess, error: sessionInsertErr } = await supabaseAdmin
         .from('table_sessions')
         .insert({
             id: newSessionId,
@@ -194,7 +218,9 @@ export async function joinOrCreateTableSession(
             table_id: tableId,
             guests: initialGuests,
             is_active: true,
-        });
+        })
+        .select('*')
+        .single();
 
     if (sessionInsertErr) {
         return { success: false, error: `Failed to create table session: ${sessionInsertErr.message}` };
@@ -221,6 +247,17 @@ export async function joinOrCreateTableSession(
             guestId: newGuestId,
             guestName: trimmedName,
             guests: initialGuests,
+            session: sanitizeTableSession(
+                (insertedSess || {
+                    id: newSessionId,
+                    restaurant_id: restaurantId,
+                    table_id: tableId,
+                    guests: initialGuests,
+                    is_active: true,
+                    started_at: new Date().toISOString(),
+                    closed_at: null,
+                }) as Record<string, unknown>
+            ),
         },
     };
 }
@@ -400,7 +437,8 @@ export async function placeSharedOrder(
     restaurantId: string,
     tableId: string,
     sessionId: string,
-    placedByName: string
+    placedByName: string,
+    hostContext?: { deviceId?: string | null; pin?: string | null }
 ): Promise<ActionResult<{ orderId: string }>> {
     // 0. Resolve the authoritative session + table (same resolver addToSharedCart uses)
     const resolved = await resolveAuthoritativeSession(restaurantId, sessionId, tableId);
@@ -409,6 +447,31 @@ export async function placeSharedOrder(
     }
     const authoritativeSessionId = resolved.sessionId;
     const authoritativeTableId = resolved.tableId;
+
+    // 0b. Enforce Host Mode KOT lock when host_mode_active === true
+    const { data: sessRow } = await supabaseAdmin
+        .from('table_sessions')
+        .select('host_mode_active, host_device_id, host_mode_type, host_pin_hash')
+        .eq('id', authoritativeSessionId)
+        .eq('restaurant_id', restaurantId)
+        .maybeSingle();
+
+    if (sessRow?.host_mode_active) {
+        if (!hostContext?.deviceId || hostContext.deviceId !== sessRow.host_device_id) {
+            return {
+                success: false,
+                error: 'Host Mode is active: only the table Host can send orders to the kitchen.',
+            };
+        }
+        if (sessRow.host_mode_type === 'pass_around' && sessRow.host_pin_hash) {
+            if (!hostContext.pin || !verifyHostPinHash(hostContext.pin, sessRow.host_pin_hash)) {
+                return {
+                    success: false,
+                    error: 'Enter the 4-digit Host PIN to confirm and send order.',
+                };
+            }
+        }
+    }
 
     // 1. Fetch current cart items (authoritative session + the browser's own session if it differs)
     const { data: cartItems, error: cartErr } = await supabaseAdmin
@@ -562,4 +625,164 @@ export async function createServiceRequest(
     await recomputeTableStatus(restaurantId, authoritativeTableId);
 
     return { success: true };
+}
+
+/**
+ * 6. Enable Host Mode (Mehmaan Mode) with atomic race-condition lock
+ */
+export async function enableHostMode(input: {
+    sessionId: string;
+    deviceId: string;
+    modeType: HostModeType;
+    pin?: string | null;
+}): Promise<ActionResult<{ session: TableSession }>> {
+    const sessionId = input.sessionId?.trim();
+    const deviceId = input.deviceId?.trim();
+    if (!sessionId || !deviceId) {
+        return { success: false, error: 'Missing table session or device identity.' };
+    }
+    if (input.modeType !== 'multi_phone' && input.modeType !== 'pass_around') {
+        return { success: false, error: 'Invalid Host Mode type.' };
+    }
+
+    let pinHash: string | null = null;
+    if (input.modeType === 'pass_around') {
+        const trimmedPin = (input.pin || '').trim();
+        if (!/^\d{4}$/.test(trimmedPin)) {
+            return { success: false, error: 'Please set a valid 4-digit numeric Host PIN.' };
+        }
+        pinHash = hashHostPin(trimmedPin);
+    }
+
+    const { data: sess, error: sessErr } = await supabaseAdmin
+        .from('table_sessions')
+        .select('id, restaurant_id, is_active')
+        .eq('id', sessionId)
+        .eq('is_active', true)
+        .maybeSingle();
+
+    if (sessErr || !sess) {
+        return { success: false, error: 'Active table session not found.' };
+    }
+
+    const { data: rest } = await supabaseAdmin
+        .from('restaurants')
+        .select('enable_host_mode')
+        .eq('id', sess.restaurant_id)
+        .maybeSingle();
+
+    if (rest && rest.enable_host_mode === false) {
+        return { success: false, error: 'Host Mode is disabled for this restaurant.' };
+    }
+
+    // Atomic conditional update: succeeds only if no other device claimed Host first
+    const { data: updated, error: updateErr } = await supabaseAdmin
+        .from('table_sessions')
+        .update({
+            host_mode_active: true,
+            host_device_id: deviceId,
+            host_mode_type: input.modeType,
+            hide_prices_for_host: true,
+            host_pin_hash: pinHash,
+        })
+        .eq('id', sessionId)
+        .eq('is_active', true)
+        .eq('host_mode_active', false)
+        .is('host_device_id', null)
+        .select('*')
+        .maybeSingle();
+
+    if (updateErr) {
+        return { success: false, error: updateErr.message };
+    }
+    if (!updated) {
+        return { success: false, error: 'Someone at your table is already hosting!' };
+    }
+
+    const sanitized = sanitizeTableSession(updated as Record<string, unknown>);
+    await broadcastHostModeUpdated(sessionId, sanitized);
+    return { success: true, data: { session: sanitized } };
+}
+
+/**
+ * 7. Verify 4-digit Host PIN in constant time (never returns host_pin_hash)
+ */
+export async function verifyHostPin(input: {
+    sessionId: string;
+    pin: string;
+}): Promise<ActionResult<{ valid: boolean }>> {
+    const trimmedPin = (input.pin || '').trim();
+    if (!/^\d{4}$/.test(trimmedPin)) {
+        return { success: false, error: 'Please enter a 4-digit PIN.' };
+    }
+
+    const { data: sess, error } = await supabaseAdmin
+        .from('table_sessions')
+        .select('host_mode_active, host_pin_hash')
+        .eq('id', input.sessionId)
+        .maybeSingle();
+
+    if (error || !sess || !sess.host_mode_active) {
+        return { success: false, error: 'Host Mode is not active on this table.' };
+    }
+
+    const valid = verifyHostPinHash(trimmedPin, sess.host_pin_hash as string | null);
+    if (!valid) {
+        return { success: false, error: 'Incorrect Host PIN.' };
+    }
+
+    return { success: true, data: { valid: true } };
+}
+
+/**
+ * 8. Disable Host Mode (Host-only, requires PIN if pass_around)
+ */
+export async function disableHostMode(input: {
+    sessionId: string;
+    deviceId: string;
+    pin?: string | null;
+}): Promise<ActionResult<{ session: TableSession }>> {
+    const { data: sess, error } = await supabaseAdmin
+        .from('table_sessions')
+        .select('id, is_active, host_mode_active, host_device_id, host_mode_type, host_pin_hash')
+        .eq('id', input.sessionId)
+        .eq('is_active', true)
+        .maybeSingle();
+
+    if (error || !sess) {
+        return { success: false, error: 'Active table session not found.' };
+    }
+    if (!sess.host_mode_active) {
+        return { success: false, error: 'Host Mode is already off.' };
+    }
+    if (!input.deviceId || sess.host_device_id !== input.deviceId) {
+        return { success: false, error: 'Only the table Host can disable Host Mode.' };
+    }
+    if (sess.host_mode_type === 'pass_around' && sess.host_pin_hash) {
+        const trimmedPin = (input.pin || '').trim();
+        if (!verifyHostPinHash(trimmedPin, sess.host_pin_hash as string)) {
+            return { success: false, error: 'Enter the 4-digit Host PIN to turn off Host Mode.' };
+        }
+    }
+
+    const { data: updated, error: updateErr } = await supabaseAdmin
+        .from('table_sessions')
+        .update({
+            host_mode_active: false,
+            host_device_id: null,
+            host_pin_hash: null,
+            hide_prices_for_host: true,
+            host_mode_type: null,
+        })
+        .eq('id', input.sessionId)
+        .select('*')
+        .single();
+
+    if (updateErr || !updated) {
+        return { success: false, error: updateErr?.message || 'Failed to disable Host Mode.' };
+    }
+
+    const sanitized = sanitizeTableSession(updated as Record<string, unknown>);
+    await broadcastHostModeUpdated(input.sessionId, sanitized);
+    return { success: true, data: { session: sanitized } };
 }

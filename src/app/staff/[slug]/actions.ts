@@ -1215,3 +1215,64 @@ export async function getFloorIncidents(
     }
     return { success: true, data: (data as DishIncident[]) || [] };
 }
+
+/**
+ * 16. Floor Staff / Waiter Override: Disable Host Mode on a table session
+ * Used when the Host's phone dies or browser storage is cleared.
+ */
+export async function staffDisableHostMode(input: {
+    sessionId: string;
+    restaurantId?: string;
+    slug?: string;
+}): Promise<ActionResult> {
+    const { data: sess, error: fetchErr } = await supabaseAdmin
+        .from('table_sessions')
+        .select('id, restaurant_id')
+        .eq('id', input.sessionId)
+        .maybeSingle();
+
+    if (fetchErr || !sess) {
+        return { success: false, error: 'Table session not found.' };
+    }
+
+    const targetRestaurantId = input.restaurantId || (sess.restaurant_id as string);
+    if (targetRestaurantId !== sess.restaurant_id) {
+        return { success: false, error: 'Unauthorized: Cross-tenant session mismatch.' };
+    }
+
+    const auth = await requireStaffAuth(targetRestaurantId, input.slug, ['WAITER', 'OWNER']);
+    if (!auth.success) return { success: false, error: auth.error };
+
+    const { data: updated, error: updateErr } = await supabaseAdmin
+        .from('table_sessions')
+        .update({
+            host_mode_active: false,
+            host_device_id: null,
+            host_pin_hash: null,
+            hide_prices_for_host: true,
+            host_mode_type: null,
+        })
+        .eq('id', input.sessionId)
+        .eq('restaurant_id', targetRestaurantId)
+        .select('id, restaurant_id, table_id, guests, is_active, started_at, closed_at, host_mode_active, host_device_id, hide_prices_for_host, host_mode_type')
+        .single();
+
+    if (updateErr) {
+        return { success: false, error: updateErr.message };
+    }
+
+    try {
+        const ch = supabaseAdmin.channel(`room:session:${input.sessionId}`);
+        await ch.send({
+            type: 'broadcast',
+            event: 'HOST_MODE_UPDATED',
+            payload: { session: { ...updated, has_host_pin: false } },
+        });
+        await supabaseAdmin.removeChannel(ch);
+    } catch {
+        // postgres_changes on table_sessions also delivers the update
+    }
+
+    await revalidateTenantSurfaces(targetRestaurantId);
+    return { success: true };
+}

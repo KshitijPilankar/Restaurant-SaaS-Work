@@ -132,7 +132,7 @@ export interface TableSession {
     closed_at: string | null;
     host_mode_active?: boolean;
     host_device_id?: string | null;
-    host_pin_hash?: string | null;
+    has_host_pin?: boolean;
     hide_prices_for_host?: boolean;
     host_mode_type?: HostModeType | null;
 }

@@ -3,6 +3,7 @@
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { PaymentMethod, PaymentStatus } from '@/types/database';
 import { recomputeTableStatus, revalidateTenantSurfaces } from '@/lib/table-lifecycle';
+import { verifyHostPinHash } from '@/lib/host-pin';
 
 export interface ActionResult<T = unknown> {
     success: boolean;
@@ -23,6 +24,8 @@ export interface RecordPaymentInput {
     razorpayOrderId?: string | null;
     razorpayPaymentId?: string | null;
     razorpaySignature?: string | null;
+    hostDeviceId?: string | null;
+    hostPin?: string | null;
 }
 
 export interface SubmitReviewInput {
@@ -56,10 +59,27 @@ export async function recordTablePayment(
     // 1. Validate active session & resolve authoritative table_id
     const { data: activeSess } = await supabaseAdmin
         .from('table_sessions')
-        .select('id, table_id, is_active')
+        .select('id, table_id, is_active, host_mode_active, host_device_id, host_mode_type, host_pin_hash')
         .eq('id', input.sessionId)
         .eq('restaurant_id', input.restaurantId)
         .maybeSingle();
+
+    if (activeSess?.host_mode_active) {
+        if (!input.hostDeviceId || input.hostDeviceId !== activeSess.host_device_id) {
+            return {
+                success: false,
+                error: 'Host Mode is active: only the table Host can unlock and pay the bill.',
+            };
+        }
+        if (activeSess.host_mode_type === 'pass_around' && activeSess.host_pin_hash) {
+            if (!input.hostPin || !verifyHostPinHash(input.hostPin, activeSess.host_pin_hash as string)) {
+                return {
+                    success: false,
+                    error: 'Enter the 4-digit Host PIN to unlock the bill and pay.',
+                };
+            }
+        }
+    }
 
     const authoritativeTableId = activeSess?.table_id || input.tableId;
 

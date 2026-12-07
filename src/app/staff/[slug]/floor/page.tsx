@@ -15,6 +15,7 @@ import {
 import { getStaffSession } from '@/app/staff/[slug]/actions';
 import { StaffPinGate } from '@/components/staff/StaffPinGate';
 import { FloorDashboard } from '@/components/staff/FloorDashboard';
+import { sanitizeTableSession } from '@/lib/host-pin';
 
 interface FloorPageProps {
     params: Promise<{ slug: string }>;
@@ -110,7 +111,7 @@ export default async function FloorPage({ params }: FloorPageProps) {
     }
 
     const initialTables = (tablesRes.data as RestaurantTable[]) || [];
-    const initialSessions = (sessionsRes.data as TableSession[]) || [];
+    const initialSessions = ((sessionsRes.data as Record<string, unknown>[]) || []).map(sanitizeTableSession);
     const activeSessionIds = new Set(initialSessions.map((s) => s.id));
 
     // Keep all non-served orders + SERVED orders belonging to active table sessions
