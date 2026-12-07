@@ -33,6 +33,7 @@ export type PaymentMethod = 'UPI' | 'CARD' | 'CASH';
 export type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED';
 export type IncidentResolution = 'REMAKE' | 'REPLACE_OTHER' | 'VOID_ONLY';
 export type IncidentStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED';
+export type HostModeType = 'multi_phone' | 'pass_around';
 
 export interface DishVariant {
     name: string;
@@ -58,6 +59,7 @@ export interface Restaurant {
     upi_id: string | null;
     google_review_url: string | null;
     status: TenantStatus;
+    enable_host_mode?: boolean;
     demo_expires_at: string | null;
     owner_user_id: string | null;
     created_at: string;
@@ -128,6 +130,11 @@ export interface TableSession {
     is_active: boolean;
     started_at: string;
     closed_at: string | null;
+    host_mode_active?: boolean;
+    host_device_id?: string | null;
+    host_pin_hash?: string | null;
+    hide_prices_for_host?: boolean;
+    host_mode_type?: HostModeType | null;
 }
 
 export interface CartItem {

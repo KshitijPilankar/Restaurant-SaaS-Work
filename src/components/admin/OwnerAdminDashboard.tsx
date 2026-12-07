@@ -243,6 +243,7 @@ export function OwnerAdminDashboard({
         googleReviewUrl: restaurant.google_review_url || '',
         logoUrl: restaurant.logo_url || '',
         coverImageUrl: restaurant.cover_image_url || '',
+        enableHostMode: restaurant.enable_host_mode ?? true,
     });
 
     // -------------------------------------------------------------------------
@@ -1936,6 +1937,44 @@ export function OwnerAdminDashboard({
                                             <p className="text-xs text-zinc-600 mt-1.5">
                                                 Guests who rate 4 or 5 stars are invited to post their review here.
                                             </p>
+                                        </div>
+                                    </div>
+
+                                    <div className="pt-5 border-t border-border">
+                                        <div className="flex items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4">
+                                            <div className="min-w-0">
+                                                <p id="host-mode-label" className="text-sm font-semibold text-zinc-900">
+                                                    Host Mode (Mehmaan Mode)
+                                                </p>
+                                                <p className="text-xs text-zinc-600 mt-0.5">
+                                                    Let a table host hide menu prices from guests and control final checkout (supports multi-phone and pass-around PIN lock).
+                                                </p>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                role="switch"
+                                                aria-labelledby="host-mode-label"
+                                                aria-checked={Boolean(settingsForm.enableHostMode)}
+                                                onClick={() =>
+                                                    setSettingsForm((prev) => ({
+                                                        ...prev,
+                                                        enableHostMode: !(prev.enableHostMode ?? true),
+                                                    }))
+                                                }
+                                                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${FOCUS} ${
+                                                    (settingsForm.enableHostMode ?? true)
+                                                        ? 'bg-emerald-600 border-emerald-700'
+                                                        : 'bg-zinc-300 border-zinc-400'
+                                                }`}
+                                            >
+                                                <span
+                                                    className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                                                        (settingsForm.enableHostMode ?? true)
+                                                            ? 'translate-x-6'
+                                                            : 'translate-x-1'
+                                                    }`}
+                                                />
+                                            </button>
                                         </div>
                                     </div>
 

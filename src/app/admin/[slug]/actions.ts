@@ -194,6 +194,7 @@ export interface UpdateRestaurantSettingsInput {
     googleReviewUrl?: string | null;
     logoUrl?: string | null;
     coverImageUrl?: string | null;
+    enableHostMode?: boolean;
 }
 
 export async function updateRestaurantSettings(
@@ -239,11 +240,18 @@ export async function updateRestaurantSettings(
             google_review_url: input.googleReviewUrl?.trim() || null,
             logo_url: input.logoUrl?.trim() || null,
             cover_image_url: input.coverImageUrl?.trim() || null,
+            enable_host_mode: input.enableHostMode ?? true,
             updated_at: new Date().toISOString(),
         })
         .eq('id', restaurantId);
 
     if (error) {
+        if (error.code === 'PGRST204' || error.message?.includes('enable_host_mode')) {
+            return {
+                success: false,
+                error: 'Please run supabase/migrations/20261207_unified_host_mode.sql in Supabase SQL Editor first.',
+            };
+        }
         return { success: false, error: error.message };
     }
 

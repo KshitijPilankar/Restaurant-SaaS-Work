@@ -25,7 +25,7 @@ CREATE TYPE payment_status AS ENUM ('PENDING', 'PAID', 'FAILED');
 ## 2. Core Tables
 
 ### 2.1 `restaurants` (Tenants)
-- `id`, `name`, `slug`, `logo_url`, `cover_image_url`, `primary_color`, `cuisine_preset`, `tax_percentage`, `wifi_ssid`, `wifi_password`, `upi_id`, `google_review_url`, `status`, `demo_expires_at`, `owner_user_id`, `created_at`, `updated_at`.
+- `id`, `name`, `slug`, `logo_url`, `cover_image_url`, `primary_color`, `cuisine_preset`, `tax_percentage`, `wifi_ssid`, `wifi_password`, `upi_id`, `google_review_url`, `status`, `enable_host_mode` (`BOOLEAN DEFAULT true`), `demo_expires_at`, `owner_user_id`, `created_at`, `updated_at`.
 
 ### 2.2 `staff_users`, `kitchen_stations`, `tables`
 - `tables`: `id`, `restaurant_id`, `table_code`, `display_name`, `capacity`, `status` (default `'FREE'`), `active_session_id`, `created_at`.
@@ -35,6 +35,7 @@ CREATE TYPE payment_status AS ENUM ('PENDING', 'PAID', 'FAILED');
 
 ### 2.4 `table_sessions` & `cart_items`
 - Enforced single active session per table via partial unique index: `idx_one_active_session_per_table`.
+- `table_sessions` Host Mode columns (from `supabase/migrations/20261207_unified_host_mode.sql`): `host_mode_active` (`BOOLEAN DEFAULT false`), `host_device_id` (`TEXT NULL`), `host_pin_hash` (`TEXT NULL`), `hide_prices_for_host` (`BOOLEAN DEFAULT true`), `host_mode_type` (`TEXT NULL CHECK IN ('multi_phone', 'pass_around')`).
 
 ### 2.5 `orders` & `order_items`
 - `orders` includes `is_replacement`, `parent_order_id`, `replacement_reason`, `held_at`, `hold_reason`, `served_at`, `approved_at`, `ready_at`.
