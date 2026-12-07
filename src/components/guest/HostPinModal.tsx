@@ -53,6 +53,7 @@ export function HostPinModal({
             onClose={onClose}
             label={title}
             placement="adaptive"
+            zIndexClassName="z-[60]"
             className="max-w-sm"
             contentClassName="px-6 pb-6 pt-1 sm:pt-6 space-y-4"
         >

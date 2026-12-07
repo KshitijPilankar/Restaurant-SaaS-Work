@@ -268,10 +268,11 @@ export function GuestAppShell({
                 setActiveDeviceCount(Math.max(1, Object.keys(state).length));
             })
             .on('broadcast', { event: 'HOST_MODE_UPDATED' }, (msg) => {
-                const payload = msg.payload as Partial<TableSession> | undefined;
-                if (!payload) return;
-                setSession((prev) => (prev ? { ...prev, ...payload } : prev));
-                if (payload.host_mode_active === false) {
+                const raw = msg.payload as { session?: Partial<TableSession> } & Partial<TableSession> | undefined;
+                const updatedSession = raw?.session ?? raw;
+                if (!updatedSession) return;
+                setSession((prev) => (prev ? { ...prev, ...updatedSession } : prev));
+                if (updatedSession.host_mode_active === false) {
                     setUnlockedHostPin(null);
                     setHostPeekPrices(false);
                 }
@@ -598,7 +599,10 @@ export function GuestAppShell({
                         hostModeType={hostModeType}
                         deviceId={deviceId}
                         unlockedHostPin={unlockedHostPin}
-                        onRequestPinUnlock={() => setIsPinModalOpen(true)}
+                        onRequestPinUnlock={() => {
+                            setIsCartOpen(false);
+                            setIsPinModalOpen(true);
+                        }}
                         onOrderPlaced={() => {
                             // The server cleared the cart rows it ordered: mirror that locally right away,
                             // open the tracker, and pull the new order + table status.
@@ -650,7 +654,10 @@ export function GuestAppShell({
                 {session && (
                     <HostPinModal
                         isOpen={isPinModalOpen}
-                        onClose={() => setIsPinModalOpen(false)}
+                        onClose={() => {
+                            setIsPinModalOpen(false);
+                            setIsCartOpen(true);
+                        }}
                         sessionId={session.id}
                         title="Unlock Host Action"
                         subtitle="Enter your 4-digit Host PIN to send this order to the kitchen."

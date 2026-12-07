@@ -21,6 +21,8 @@ import {
     AlertTriangle,
     Banknote,
     Ban,
+    Crown,
+    Unlock,
 } from 'lucide-react';
 import {
     Restaurant,
@@ -50,6 +52,7 @@ import {
     transferTableSession,
     getFloorIncidents,
     logoutStaff,
+    staffDisableHostMode,
 } from '@/app/staff/[slug]/actions';
 
 interface OrderWithItems extends Order {
@@ -539,6 +542,35 @@ export function FloorDashboard({
         });
     };
 
+    const handleDisableHostMode = (sessionId: string) => {
+        startActionTransition(async () => {
+            const res = await staffDisableHostMode({
+                sessionId,
+                restaurantId: restaurant.id,
+                slug: restaurant.slug,
+            });
+            if (res.success) {
+                setSessions((prev) =>
+                    prev.map((s) =>
+                        s.id === sessionId
+                            ? {
+                                  ...s,
+                                  host_mode_active: false,
+                                  host_device_id: null,
+                                  has_host_pin: false,
+                                  host_mode_type: null,
+                              }
+                            : s
+                    )
+                );
+                showNotice('success', 'Host Mode disabled. Normal prices restored for this table.');
+                router.refresh();
+            } else {
+                showNotice('error', res.error || 'Failed to disable Host Mode.');
+            }
+        });
+    };
+
     const handleTransferTable = () => {
         if (!selectedTable || !transferTargetId) return;
         const target = freeTables.find((t) => t.id === transferTargetId);
@@ -1001,6 +1033,15 @@ export function FloorDashboard({
 
                                         <span className="block text-base font-medium text-zinc-300">{table.display_name}</span>
 
+                                        {tableSession?.host_mode_active && (
+                                            <span className="inline-flex items-center gap-1 self-start rounded-md border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-xs font-bold text-amber-200">
+                                                <Crown aria-hidden="true" className="size-3.5 shrink-0 text-amber-300" />
+                                                <span>
+                                                    Host Mode ON ({tableSession.host_mode_type === 'pass_around' ? 'Pass-Around' : 'Multi-Phone'})
+                                                </span>
+                                            </span>
+                                        )}
+
                                         <span
                                             className={`inline-flex items-center gap-1.5 self-start rounded-lg bg-black/40 px-2.5 py-1 text-sm font-bold ${effectiveConf.text}`}
                                         >
@@ -1066,6 +1107,32 @@ export function FloorDashboard({
                                 </span>
                             </p>
                         </div>
+
+                        {/* Host Mode Active Card + Staff Override */}
+                        {selectedSession?.host_mode_active && (
+                            <div className="space-y-3 rounded-2xl border border-amber-500/40 bg-amber-950/40 p-4 text-sm text-amber-100">
+                                <div className="flex items-start gap-2.5">
+                                    <Crown aria-hidden="true" className="mt-0.5 size-5 shrink-0 text-amber-300" />
+                                    <div>
+                                        <strong className="block text-base text-white">
+                                            Host Mode ON ({selectedSession.host_mode_type === 'pass_around' ? 'Pass-Around' : 'Multi-Phone'})
+                                        </strong>
+                                        <span className="text-amber-200/90">
+                                            Prices are hidden for guests at this table. Disable if the Host&apos;s phone died or needs help.
+                                        </span>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => handleDisableHostMode(selectedSession.id)}
+                                    disabled={isActionPending}
+                                    className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/20 px-4 text-sm font-bold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+                                >
+                                    <Unlock aria-hidden="true" className="size-4" />
+                                    <span>Disable Host Mode (Staff Override)</span>
+                                </button>
+                            </div>
+                        )}
 
                         {/* Bill Requested / Cash Pending Confirmation */}
                         {selectedSession && (selectedTable.status === 'BILL' || hasPendingCash) && (
