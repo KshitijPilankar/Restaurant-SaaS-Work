@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useTransition } from 'react';
-import { X, Plus, Minus, Trash2, ShoppingBag, ArrowRight, AlertCircle, Utensils } from 'lucide-react';
-import { CartItem, Restaurant, RestaurantTable, MenuItem } from '@/types/database';
+import { X, Plus, Minus, Trash2, ShoppingBag, ArrowRight, AlertCircle, Utensils, Crown, Lock } from 'lucide-react';
+import { CartItem, Restaurant, RestaurantTable, MenuItem, HostModeType } from '@/types/database';
 import { placeSharedOrder } from '@/app/r/[slug]/actions';
 import type { OptimisticAddInput } from '@/lib/use-optimistic-cart';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
@@ -25,6 +25,13 @@ interface SharedCartDrawerProps {
     onOrderPlaced: (orderId: string) => void;
     /** Server says the cart is empty although the drawer shows items: the browser's copy is stale. */
     onCartOutOfSync?: () => void;
+    arePricesHidden?: boolean;
+    hostModeActive?: boolean;
+    isHost?: boolean;
+    hostModeType?: HostModeType | null;
+    deviceId?: string;
+    unlockedHostPin?: string | null;
+    onRequestPinUnlock?: (onSuccess: (pin: string) => void) => void;
 }
 
 export function SharedCartDrawer({
@@ -42,6 +49,13 @@ export function SharedCartDrawer({
     waitForCartSync,
     onOrderPlaced,
     onCartOutOfSync,
+    arePricesHidden = false,
+    hostModeActive = false,
+    isHost = false,
+    hostModeType = null,
+    deviceId = '',
+    unlockedHostPin = null,
+    onRequestPinUnlock,
 }: SharedCartDrawerProps) {
     const [isPlacing, startPlaceTransition] = useTransition();
     const [error, setError] = React.useState<string | null>(null);
@@ -55,7 +69,7 @@ export function SharedCartDrawer({
     const taxAmount = Math.round((subtotal * taxRate) / 100);
     const grandTotal = subtotal + taxAmount;
 
-    const handlePlaceOrder = () => {
+    const executePlaceOrder = (pinOverride?: string) => {
         setError(null);
         startPlaceTransition(async () => {
             await waitForCartSync();
@@ -63,20 +77,32 @@ export function SharedCartDrawer({
                 restaurant.id,
                 table.id,
                 sessionId,
-                currentGuestName || 'Table Guest'
+                currentGuestName || 'Table Guest',
+                hostModeActive
+                    ? { deviceId, pin: pinOverride ?? unlockedHostPin }
+                    : undefined
             );
 
             if (res.success && res.data) {
                 onOrderPlaced(res.data.orderId);
                 onClose();
             } else if (res.error && /cart is empty/i.test(res.error)) {
-                // The order was most likely already sent (e.g. double tap or another diner): resync, don't strand the guest.
                 onCartOutOfSync?.();
                 setError('This cart was already ordered or cleared. Check Track Order for its status.');
             } else {
                 setError(res.error || 'Failed to place order. Please try again.');
             }
         });
+    };
+
+    const handlePlaceOrder = () => {
+        if (hostModeActive && isHost && hostModeType === 'pass_around' && !unlockedHostPin && onRequestPinUnlock) {
+            onRequestPinUnlock((verifiedPin) => {
+                executePlaceOrder(verifiedPin);
+            });
+            return;
+        }
+        executePlaceOrder();
     };
 
     // Quick Add puts one of a suggested dish into the shared cart with the dish's default portion.
@@ -127,6 +153,16 @@ export function SharedCartDrawer({
 
             {/* Items */}
             <div className="flex-1 space-y-5 overflow-y-auto p-5">
+                {hostModeActive && (
+                    <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+                        <Crown aria-hidden="true" className="size-4 shrink-0 text-amber-700" />
+                        <span>
+                            {hostModeType === 'pass_around'
+                                ? 'Host Mode is ON — pass the phone around'
+                                : "You're being hosted today — order anything you like!"}
+                        </span>
+                    </div>
+                )}
                 {cartItems.length === 0 ? (
                     <div className="space-y-2 py-16 text-center">
                         <Utensils aria-hidden="true" className="mx-auto size-10 text-muted-foreground/60" />
@@ -157,8 +193,12 @@ export function SharedCartDrawer({
                                         </h3>
 
                                         <p className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                                            <span className="font-mono font-bold text-foreground tabular-nums">₹{itemTotal}</span>
-                                            <span aria-hidden="true">·</span>
+                                            {!arePricesHidden && (
+                                                <>
+                                                    <span className="font-mono font-bold text-foreground tabular-nums">₹{itemTotal}</span>
+                                                    <span aria-hidden="true">·</span>
+                                                </>
+                                            )}
                                             <span>
                                                 Added by{' '}
                                                 <strong className="font-semibold text-foreground">
@@ -220,9 +260,11 @@ export function SharedCartDrawer({
                                 >
                                     <div>
                                         <h3 className="line-clamp-1 text-sm font-semibold text-foreground">{up.name}</h3>
-                                        <span className="font-mono text-sm font-bold text-foreground tabular-nums">
-                                            ₹{up.base_price}
-                                        </span>
+                                        {!arePricesHidden && (
+                                            <span className="font-mono text-sm font-bold text-foreground tabular-nums">
+                                                ₹{up.base_price}
+                                            </span>
+                                        )}
                                     </div>
                                     <button
                                         type="button"
@@ -240,7 +282,7 @@ export function SharedCartDrawer({
                 )}
 
                 {/* Bill breakdown */}
-                {cartItems.length > 0 && (
+                {cartItems.length > 0 && !arePricesHidden && (
                     <dl className="space-y-2 rounded-2xl border border-border bg-muted/40 p-4 text-sm">
                         <div className="flex justify-between text-muted-foreground">
                             <dt>Item Subtotal</dt>
@@ -271,28 +313,49 @@ export function SharedCartDrawer({
             {/* Footer action */}
             {cartItems.length > 0 && (
                 <div className="shrink-0 border-t border-border bg-card p-4 pb-safe shadow-lg">
-                    <button
-                        type="button"
-                        onClick={handlePlaceOrder}
-                        disabled={isPlacing || cartItems.length === 0}
-                        className="flex min-h-14 w-full items-center justify-between gap-3 rounded-2xl bg-brand px-5 py-2.5 text-left text-brand-foreground shadow-lg transition-transform active:scale-[0.98] disabled:opacity-60"
-                    >
-                        <span>
-                            <span className="block text-xs font-semibold tracking-wide uppercase opacity-80">
-                                Send to Kitchen
-                            </span>
-                            <span className="block text-base font-extrabold">
-                                {isPlacing ? 'Placing Order…' : 'Place Table Order'}
-                            </span>
-                        </span>
-                        <span className="flex items-center gap-1.5 font-mono text-base font-extrabold tabular-nums">
-                            <span>₹{grandTotal}</span>
-                            <ArrowRight aria-hidden="true" className="size-4" />
-                        </span>
-                    </button>
-                    <p className="mt-2 text-center text-xs text-muted-foreground">
-                        Floor staff verify your order before the kitchen starts.
-                    </p>
+                    {hostModeActive && !isHost ? (
+                        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3.5 text-center">
+                            <p className="text-sm font-bold text-amber-900">
+                                Waiting for Host to send order to kitchen
+                            </p>
+                            <p className="mt-0.5 text-xs text-amber-800">
+                                Keep adding dishes to the shared cart — your Host will confirm and fire the KOT.
+                            </p>
+                        </div>
+                    ) : (
+                        <>
+                            <button
+                                type="button"
+                                onClick={handlePlaceOrder}
+                                disabled={isPlacing || cartItems.length === 0}
+                                className="flex min-h-14 w-full items-center justify-between gap-3 rounded-2xl bg-brand px-5 py-2.5 text-left text-brand-foreground shadow-lg transition-transform active:scale-[0.98] disabled:opacity-60"
+                            >
+                                <span>
+                                    <span className="block text-xs font-semibold tracking-wide uppercase opacity-80">
+                                        Send to Kitchen
+                                    </span>
+                                    <span className="block text-base font-extrabold">
+                                        {isPlacing
+                                            ? 'Placing Order…'
+                                            : hostModeActive && hostModeType === 'pass_around' && !unlockedHostPin
+                                              ? 'Unlock & Send Order'
+                                              : 'Place Table Order'}
+                                    </span>
+                                </span>
+                                <span className="flex items-center gap-1.5 font-mono text-base font-extrabold tabular-nums">
+                                    {!arePricesHidden && <span>₹{grandTotal}</span>}
+                                    {hostModeActive && hostModeType === 'pass_around' && !unlockedHostPin ? (
+                                        <Lock aria-hidden="true" className="size-4" />
+                                    ) : (
+                                        <ArrowRight aria-hidden="true" className="size-4" />
+                                    )}
+                                </span>
+                            </button>
+                            <p className="mt-2 text-center text-xs text-muted-foreground">
+                                Floor staff verify your order before the kitchen starts.
+                            </p>
+                        </>
+                    )}
                 </div>
             )}
         </BottomSheet>

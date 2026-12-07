@@ -1,9 +1,10 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Wifi, Bell, Users, Copy, Check, X } from 'lucide-react';
-import { Restaurant, RestaurantTable, TableGuest, Order, OrderItem } from '@/types/database';
+import { Wifi, Bell, Users, Copy, Check, X, Crown, Eye, EyeOff } from 'lucide-react';
+import { Restaurant, RestaurantTable, TableGuest, Order, OrderItem, TableSession } from '@/types/database';
 import { ServiceRequestModal } from '@/components/guest/ServiceRequestModal';
+import { HostModeModal } from '@/components/guest/HostModeModal';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 
 interface OrderWithItems extends Order {
@@ -14,22 +15,39 @@ interface GuestHeaderProps {
     restaurant: Restaurant;
     table: RestaurantTable;
     sessionId: string | null;
+    session?: TableSession | null;
     guests: TableGuest[];
     currentGuestName: string | null;
     orders?: OrderWithItems[];
+    deviceId?: string;
+    activeDeviceCount?: number;
+    isHost?: boolean;
+    hostPeekPrices?: boolean;
+    onTogglePeekPrices?: () => void;
+    onSessionUpdated?: (session: TableSession) => void;
+    onHostModeDisabled?: () => void;
 }
 
 export function GuestHeader({
     restaurant,
     table,
     sessionId,
+    session = null,
     guests,
     currentGuestName,
     orders = [],
+    deviceId = '',
+    activeDeviceCount = 1,
+    isHost = false,
+    hostPeekPrices = false,
+    onTogglePeekPrices,
+    onSessionUpdated,
+    onHostModeDisabled,
 }: GuestHeaderProps) {
     const [showWifi, setShowWifi] = useState(false);
     const [showGuests, setShowGuests] = useState(false);
     const [showService, setShowService] = useState(false);
+    const [showHostModal, setShowHostModal] = useState(false);
     const [copiedPass, setCopiedPass] = useState(false);
 
     const handleCopyWifi = () => {
@@ -108,6 +126,92 @@ export function GuestHeader({
                     </button>
                 </div>
             </header>
+
+            {/* Slim Host Mode (Mehmaan Mode) sub-bar */}
+            {restaurant.enable_host_mode !== false && sessionId && (
+                <div className="border-b border-border/60 bg-amber-50/70 px-4 py-1.5 backdrop-blur-sm">
+                    <div className="mx-auto flex max-w-4xl items-center justify-between gap-2">
+                        {!session?.host_mode_active ? (
+                            <>
+                                <span className="truncate text-xs text-muted-foreground">
+                                    Treating your table? Hide prices for guests.
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowHostModal(true)}
+                                    className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-bold text-amber-900 transition-colors hover:bg-amber-500/25 active:scale-95"
+                                >
+                                    <Crown aria-hidden="true" className="size-3.5 text-amber-700" />
+                                    <span>Host Mode</span>
+                                </button>
+                            </>
+                        ) : isHost ? (
+                            <>
+                                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold text-amber-900">
+                                    <Crown aria-hidden="true" className="size-3.5 text-amber-700" />
+                                    <span>Host Mode ON</span>
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                    {session.host_mode_type === 'multi_phone' && onTogglePeekPrices && (
+                                        <button
+                                            type="button"
+                                            onClick={onTogglePeekPrices}
+                                            className="inline-flex min-h-9 items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
+                                            aria-label={hostPeekPrices ? 'Hide prices on my screen' : 'Peek prices on my screen'}
+                                        >
+                                            {hostPeekPrices ? (
+                                                <EyeOff aria-hidden="true" className="size-3.5" />
+                                            ) : (
+                                                <Eye aria-hidden="true" className="size-3.5" />
+                                            )}
+                                            <span>{hostPeekPrices ? 'Hide' : 'Peek ₹'}</span>
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowHostModal(true)}
+                                        className="inline-flex min-h-9 items-center rounded-full border border-amber-500/30 bg-card px-2.5 py-1 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
+                                    >
+                                        Manage
+                                    </button>
+                                </div>
+                            </>
+                        ) : (
+                            <div className="flex w-full items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                                    <Crown aria-hidden="true" className="size-3.5 text-amber-700" />
+                                    <span>You&apos;re being hosted today — prices are hidden</span>
+                                </span>
+                                {session.host_mode_type === 'pass_around' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowHostModal(true)}
+                                        className="inline-flex min-h-9 shrink-0 items-center rounded-full border border-amber-500/30 bg-card px-2.5 py-1 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
+                                    >
+                                        Host
+                                    </button>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
+
+            {/* Host Mode Modal */}
+            {sessionId && (
+                <HostModeModal
+                    isOpen={showHostModal}
+                    onClose={() => setShowHostModal(false)}
+                    session={session}
+                    deviceId={deviceId}
+                    activeDeviceCount={activeDeviceCount}
+                    isHost={isHost}
+                    hostPeekPrices={hostPeekPrices}
+                    onTogglePeekPrices={onTogglePeekPrices || (() => {})}
+                    onSessionUpdated={(updated) => onSessionUpdated?.(updated)}
+                    onDisabled={() => onHostModeDisabled?.()}
+                />
+            )}
 
             {/* Service Request Modal */}
             <ServiceRequestModal

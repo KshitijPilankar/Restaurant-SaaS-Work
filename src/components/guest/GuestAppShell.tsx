@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { ArrowRight, AlertCircle } from 'lucide-react';
+import { ArrowRight, AlertCircle, Crown } from 'lucide-react';
 import {
     Restaurant,
     RestaurantTable,
@@ -24,6 +24,7 @@ import { DishDetailDrawer } from '@/components/guest/DishDetailDrawer';
 import { SharedCartDrawer } from '@/components/guest/SharedCartDrawer';
 import { LiveOrderTracker } from '@/components/guest/LiveOrderTracker';
 import { BillCheckoutDrawer } from '@/components/guest/BillCheckoutDrawer';
+import { HostPinModal } from '@/components/guest/HostPinModal';
 
 interface OrderWithItems extends Order {
     order_items?: OrderItem[];
@@ -54,6 +55,39 @@ export function GuestAppShell({
     const [currentGuestId, setCurrentGuestId] = useState<string | null>(null);
     const [currentGuestName, setCurrentGuestName] = useState<string | null>(null);
     const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
+
+    // Host Mode (Mehmaan Mode) State
+    const [deviceId, setDeviceId] = useState<string>('');
+    const [activeDeviceCount, setActiveDeviceCount] = useState<number>(1);
+    const [hostPeekPrices, setHostPeekPrices] = useState<boolean>(false);
+    const [unlockedHostPin, setUnlockedHostPin] = useState<string | null>(null);
+    const [isPinModalOpen, setIsPinModalOpen] = useState<boolean>(false);
+
+    useEffect(() => {
+        try {
+            let storedId = localStorage.getItem('dineos_device_id');
+            if (!storedId) {
+                storedId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                    ? crypto.randomUUID()
+                    : `dev_${Math.random().toString(36).slice(2)}_${Date.now()}`;
+                localStorage.setItem('dineos_device_id', storedId);
+            }
+            setDeviceId(storedId);
+        } catch {
+            setDeviceId(`dev_${Date.now()}`);
+        }
+    }, []);
+
+    const hostModeActive = Boolean(session?.host_mode_active);
+    const hostModeType = session?.host_mode_type || null;
+    const isHost = Boolean(hostModeActive && session?.host_device_id && deviceId && session.host_device_id === deviceId);
+    const arePricesHidden = !hostModeActive
+        ? false
+        : hostModeType === 'pass_around'
+            ? !unlockedHostPin
+            : !isHost
+                ? true
+                : !hostPeekPrices;
 
     // Live Cart & Orders State
     const [cartItems, setCartItems] = useState<CartItem[]>(initialCart);
@@ -163,6 +197,11 @@ export function GuestAppShell({
                     is_active: true,
                     started_at: new Date().toISOString(),
                     closed_at: null,
+                    host_mode_active: false,
+                    host_device_id: null,
+                    has_host_pin: false,
+                    hide_prices_for_host: true,
+                    host_mode_type: null,
                 };
             }
             const exists = prev.guests.some((g) => g.guest_id === guestId);
@@ -217,7 +256,26 @@ export function GuestAppShell({
         };
 
         const channel = supabase
-            .channel(`room:session:${activeSessionId || table.id}`)
+            .channel(`room:session:${activeSessionId || table.id}`, {
+                config: {
+                    presence: {
+                        key: deviceId || currentGuestId || 'anon',
+                    },
+                },
+            })
+            .on('presence', { event: 'sync' }, () => {
+                const state = channel.presenceState();
+                setActiveDeviceCount(Math.max(1, Object.keys(state).length));
+            })
+            .on('broadcast', { event: 'HOST_MODE_UPDATED' }, (msg) => {
+                const payload = msg.payload as Partial<TableSession> | undefined;
+                if (!payload) return;
+                setSession((prev) => (prev ? { ...prev, ...payload } : prev));
+                if (payload.host_mode_active === false) {
+                    setUnlockedHostPin(null);
+                    setHostPeekPrices(false);
+                }
+            })
             .on(
                 'postgres_changes',
                 {
@@ -350,20 +408,26 @@ export function GuestAppShell({
                                 setCurrentGuestName(null);
                                 setOrders([]);
                                 setCartItems([]);
+                                setUnlockedHostPin(null);
+                                setHostPeekPrices(false);
                                 setIsJoinModalOpen(true);
                             }
                         }
                     }
                 }
             )
-            .subscribe();
+            .subscribe(async (status) => {
+                if (status === 'SUBSCRIBED' && deviceId) {
+                    await channel.track({ deviceId });
+                }
+            });
 
         return () => {
             disposed = true;
             retryTimers.forEach((t) => window.clearTimeout(t));
             supabase.removeChannel(channel);
         };
-    }, [restaurant.id, restaurant.slug, router, session?.id, storageKey, table.active_session_id, table.id, isCartBusy]);
+    }, [restaurant.id, restaurant.slug, router, session?.id, storageKey, table.active_session_id, table.id, isCartBusy, deviceId, currentGuestId]);
 
     // Cart calculations
     const cartCount = useMemo(() => {
@@ -399,19 +463,41 @@ export function GuestAppShell({
                     restaurant={restaurant}
                     table={table}
                     sessionId={session?.id || null}
+                    session={session}
                     guests={session?.guests || []}
                     currentGuestName={currentGuestName}
                     orders={orders}
+                    deviceId={deviceId}
+                    activeDeviceCount={activeDeviceCount}
+                    isHost={isHost}
+                    hostPeekPrices={hostPeekPrices}
+                    onTogglePeekPrices={() => setHostPeekPrices((prev) => !prev)}
+                    onSessionUpdated={(updated) => setSession(updated)}
+                    onHostModeDisabled={() => {
+                        setUnlockedHostPin(null);
+                        setHostPeekPrices(false);
+                    }}
                 />
 
                 {/* Menu Explorer */}
                 <main className="flex-1 pt-2">
+                    {hostModeActive && (
+                        <div className="mx-4 mb-2 flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-950">
+                            <Crown aria-hidden="true" className="size-4 shrink-0 text-amber-700" />
+                            <p className="leading-snug font-medium">
+                                {isHost
+                                    ? 'Host Mode is active — prices are hidden for your guests.'
+                                    : "You're being hosted today. Order anything you'd like — prices are hidden."}
+                            </p>
+                        </div>
+                    )}
                     <MenuExplorer
                         categories={categories}
                         menuItems={menuItems}
                         cartItems={cartItems}
                         currentGuestId={currentGuestId}
                         currentGuestName={currentGuestName}
+                        arePricesHidden={arePricesHidden}
                         onSelectDish={(dish) => {
                             if (!currentGuestId || !currentGuestName) {
                                 setIsJoinModalOpen(true);
@@ -444,7 +530,7 @@ export function GuestAppShell({
                                 <span className="min-w-0">
                                     <span className="block text-sm leading-tight font-bold">Shared Table Cart</span>
                                     <span className="block font-mono text-xs font-medium tabular-nums opacity-80">
-                                        ₹{cartSubtotal} + taxes
+                                        {arePricesHidden ? 'Prices hidden (Host Mode)' : `₹${cartSubtotal} + taxes`}
                                     </span>
                                 </span>
                             </span>
@@ -488,6 +574,7 @@ export function GuestAppShell({
                     isOpen={isDishOpen}
                     onClose={() => setIsDishOpen(false)}
                     onAdd={cart.addItem}
+                    arePricesHidden={arePricesHidden}
                 />
 
                 {/* Shared Cart Drawer */}
@@ -505,6 +592,13 @@ export function GuestAppShell({
                         onChangeQuantity={cart.changeQuantity}
                         onQuickAdd={cart.addItem}
                         waitForCartSync={cart.flush}
+                        arePricesHidden={arePricesHidden}
+                        hostModeActive={hostModeActive}
+                        isHost={isHost}
+                        hostModeType={hostModeType}
+                        deviceId={deviceId}
+                        unlockedHostPin={unlockedHostPin}
+                        onRequestPinUnlock={() => setIsPinModalOpen(true)}
                         onOrderPlaced={() => {
                             // The server cleared the cart rows it ordered: mirror that locally right away,
                             // open the tracker, and pull the new order + table status.
@@ -527,6 +621,10 @@ export function GuestAppShell({
                     isOpen={isTrackerOpen}
                     onClose={() => setIsTrackerOpen(false)}
                     onOpenCheckout={() => setIsBillOpen(true)}
+                    arePricesHidden={arePricesHidden}
+                    hostModeActive={hostModeActive}
+                    isHost={isHost}
+                    hostModeType={hostModeType}
                 />
 
                 {/* Bill & Checkout Drawer */}
@@ -539,6 +637,24 @@ export function GuestAppShell({
                         currentGuestName={currentGuestName}
                         isOpen={isBillOpen}
                         onClose={() => setIsBillOpen(false)}
+                        hostModeActive={hostModeActive}
+                        isHost={isHost}
+                        hostModeType={hostModeType}
+                        deviceId={deviceId}
+                        unlockedHostPin={unlockedHostPin}
+                        onPinVerified={(pin) => setUnlockedHostPin(pin)}
+                    />
+                )}
+
+                {/* Host PIN Modal (Pass-Around unlock for sending order) */}
+                {session && (
+                    <HostPinModal
+                        isOpen={isPinModalOpen}
+                        onClose={() => setIsPinModalOpen(false)}
+                        sessionId={session.id}
+                        title="Unlock Host Action"
+                        subtitle="Enter your 4-digit Host PIN to send this order to the kitchen."
+                        onVerified={(pin) => setUnlockedHostPin(pin)}
                     />
                 )}
 

@@ -12,6 +12,7 @@ interface DishDetailDrawerProps {
     onClose: () => void;
     /** Updates the cart instantly and saves in the background; the drawer closes without waiting. */
     onAdd: (input: OptimisticAddInput) => void;
+    arePricesHidden?: boolean;
 }
 
 export function DishDetailDrawer({
@@ -19,6 +20,7 @@ export function DishDetailDrawer({
     isOpen,
     onClose,
     onAdd,
+    arePricesHidden = false,
 }: DishDetailDrawerProps) {
     const [selectedVariant, setSelectedVariant] = useState<DishVariant | null>(null);
     const [quantity, setQuantity] = useState(1);
@@ -113,7 +115,9 @@ export function DishDetailDrawer({
                         <h2 className="font-display text-2xl leading-tight font-semibold tracking-tight text-balance text-foreground">
                             {dish.name}
                         </h2>
-                        <p className="pt-1 font-mono text-xl font-bold text-foreground tabular-nums">₹{unitPrice}</p>
+                        {!arePricesHidden && (
+                            <p className="pt-1 font-mono text-xl font-bold text-foreground tabular-nums">₹{unitPrice}</p>
+                        )}
                     </div>
 
                     {(dish.is_bestseller || hasSpice || dish.prep_time_mins) && (
@@ -176,9 +180,11 @@ export function DishDetailDrawer({
                                     >
                                         <span className="min-w-0">
                                             <span className="block text-sm font-semibold text-foreground">{v.name}</span>
-                                            <span className="block font-mono text-xs font-bold text-muted-foreground tabular-nums">
-                                                ₹{varPrice}
-                                            </span>
+                                            {!arePricesHidden && (
+                                                <span className="block font-mono text-xs font-bold text-muted-foreground tabular-nums">
+                                                    ₹{varPrice}
+                                                </span>
+                                            )}
                                         </span>
                                         {isSelected && <Check aria-hidden="true" className="size-4 shrink-0 text-foreground" />}
                                     </button>
@@ -238,10 +244,12 @@ export function DishDetailDrawer({
                 <button
                     type="button"
                     onClick={handleAddToCart}
-                    className="flex h-12 flex-1 items-center justify-between rounded-xl bg-brand px-4 text-sm font-bold text-brand-foreground shadow-md transition-transform active:scale-[0.98]"
+                    className={`flex h-12 flex-1 items-center rounded-xl bg-brand px-4 text-sm font-bold text-brand-foreground shadow-md transition-transform active:scale-[0.98] ${
+                        arePricesHidden ? 'justify-center' : 'justify-between'
+                    }`}
                 >
                     <span>Add to Table Cart</span>
-                    <span className="font-mono tabular-nums">₹{totalPrice}</span>
+                    {!arePricesHidden && <span className="font-mono tabular-nums">₹{totalPrice}</span>}
                 </button>
             </div>
         </BottomSheet>

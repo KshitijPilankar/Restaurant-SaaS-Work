@@ -13,9 +13,12 @@ import {
     X,
     AlertCircle,
     Smartphone,
+    Crown,
+    Lock,
 } from 'lucide-react';
-import { Restaurant, RestaurantTable, Order, OrderItem, PaymentMethod } from '@/types/database';
+import { Restaurant, RestaurantTable, Order, OrderItem, PaymentMethod, HostModeType } from '@/types/database';
 import { recordTablePayment } from '@/app/r/[slug]/checkout-actions';
+import { verifyHostPin } from '@/app/r/[slug]/actions';
 import { PostPaymentReviewModal } from '@/components/guest/PostPaymentReviewModal';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 
@@ -31,6 +34,12 @@ interface BillCheckoutDrawerProps {
     currentGuestName: string;
     isOpen: boolean;
     onClose: () => void;
+    hostModeActive?: boolean;
+    isHost?: boolean;
+    hostModeType?: HostModeType | null;
+    deviceId?: string;
+    unlockedHostPin?: string | null;
+    onPinVerified?: (pin: string) => void;
 }
 
 type SplitTab = 'FULL' | 'EQUAL' | 'ITEMIZED';
@@ -43,6 +52,12 @@ export function BillCheckoutDrawer({
     currentGuestName,
     isOpen,
     onClose,
+    hostModeActive = false,
+    isHost = false,
+    hostModeType = null,
+    deviceId,
+    unlockedHostPin = null,
+    onPinVerified,
 }: BillCheckoutDrawerProps) {
     const router = useRouter();
     const [splitTab, setSplitTab] = useState<SplitTab>('FULL');
@@ -55,6 +70,32 @@ export function BillCheckoutDrawer({
     const [showReviewModal, setShowReviewModal] = useState(false);
     const [paymentSuccess, setPaymentSuccess] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+    const [pinInput, setPinInput] = useState('');
+    const [pinError, setPinError] = useState<string | null>(null);
+    const [isVerifyingPin, setIsVerifyingPin] = useState(false);
+
+    const effectiveSplitTab: SplitTab = hostModeActive ? 'FULL' : splitTab;
+    const isGuestBlocked = hostModeActive && !isHost && hostModeType !== 'pass_around';
+    const needsPinUnlock = hostModeActive && hostModeType === 'pass_around' && !unlockedHostPin;
+
+    const handleUnlockBillPin = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (pinInput.length !== 4) {
+            setPinError('Please enter your 4-digit Host PIN.');
+            return;
+        }
+        setPinError(null);
+        setIsVerifyingPin(true);
+        const res = await verifyHostPin({ sessionId, pin: pinInput });
+        setIsVerifyingPin(false);
+        if (!res.success) {
+            setPinError(res.error || 'Incorrect PIN.');
+            return;
+        }
+        onPinVerified?.(pinInput);
+        setPinInput('');
+    };
 
     // Filter valid non-cancelled orders
     const validOrders = useMemo(() => {
@@ -108,9 +149,9 @@ export function BillCheckoutDrawer({
         });
     }, [validOrders, taxRate]);
 
-    // Active payable calculations based on selected Split Tab
+    // Active payable calculations based on selected Split Tab (forced FULL in Host Mode)
     const payableDetails = useMemo(() => {
-        if (splitTab === 'FULL') {
+        if (effectiveSplitTab === 'FULL') {
             const finalPayable = fullBillWithoutTip + selectedTip;
             return {
                 label: 'Full Table Bill',
@@ -119,7 +160,7 @@ export function BillCheckoutDrawer({
                 tip: selectedTip,
                 total: finalPayable,
             };
-        } else if (splitTab === 'EQUAL') {
+        } else if (effectiveSplitTab === 'EQUAL') {
             const count = Math.max(1, equalSplitCount);
             const perPersonSubtotal = Math.round(totalSubtotal / count);
             const perPersonTax = Math.round(totalTax / count);
@@ -146,7 +187,7 @@ export function BillCheckoutDrawer({
             };
         }
     }, [
-        splitTab,
+        effectiveSplitTab,
         equalSplitCount,
         selectedDinerName,
         totalSubtotal,
@@ -201,6 +242,8 @@ export function BillCheckoutDrawer({
                 method: selectedMethod,
                 razorpayOrderId,
                 razorpayPaymentId,
+                hostDeviceId: hostModeActive ? deviceId : null,
+                hostPin: hostModeActive ? unlockedHostPin : null,
             });
 
             if (res.success) {
@@ -231,10 +274,20 @@ export function BillCheckoutDrawer({
                         <Receipt aria-hidden="true" className="size-[18px]" />
                     </div>
                     <div className="min-w-0">
-                        <h2 className="font-display text-lg leading-tight font-semibold tracking-tight text-foreground">Checkout & Bill</h2>
+                        <h2 className="font-display text-lg leading-tight font-semibold tracking-tight text-foreground">
+                            {hostModeActive && isHost ? 'Review & Pay Bill' : 'Checkout & Bill'}
+                        </h2>
                         <p className="truncate text-xs text-muted-foreground">
-                            {table.display_name} · Total bill{' '}
-                            <span className="font-mono font-semibold text-foreground tabular-nums">₹{fullBillWithoutTip}</span>
+                            {table.display_name}
+                            {!isGuestBlocked && !needsPinUnlock && (
+                                <>
+                                    {' '}
+                                    · Total bill{' '}
+                                    <span className="font-mono font-semibold text-foreground tabular-nums">
+                                        ₹{fullBillWithoutTip}
+                                    </span>
+                                </>
+                            )}
                         </p>
                     </div>
                 </div>
@@ -250,7 +303,57 @@ export function BillCheckoutDrawer({
 
             {/* Content */}
             <div className="flex-1 space-y-5 overflow-y-auto p-5">
-                {paymentSuccess ? (
+                {isGuestBlocked ? (
+                    <div className="space-y-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-center my-6">
+                        <Crown aria-hidden="true" className="mx-auto size-10 text-amber-700" />
+                        <h3 className="font-display text-lg font-semibold text-foreground">
+                            Your Host is handling the bill for this table.
+                        </h3>
+                        <p className="text-sm text-muted-foreground">
+                            Enjoy your meal — the table Host will review and settle the final bill.
+                        </p>
+                    </div>
+                ) : needsPinUnlock ? (
+                    <form onSubmit={handleUnlockBillPin} className="space-y-4 rounded-2xl border border-border bg-muted/40 p-5 my-4">
+                        <div className="text-center space-y-1">
+                            <div className="mx-auto flex size-12 items-center justify-center rounded-2xl bg-zinc-900 text-white">
+                                <Lock aria-hidden="true" className="size-6" />
+                            </div>
+                            <h3 className="font-display text-lg font-semibold text-foreground pt-2">Unlock Bill</h3>
+                            <p className="text-xs text-muted-foreground">
+                                Enter your 4-digit Host PIN to reveal prices, GST breakdown, and payment options.
+                            </p>
+                        </div>
+
+                        <input
+                            type="password"
+                            inputMode="numeric"
+                            autoFocus
+                            maxLength={4}
+                            value={pinInput}
+                            onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                            placeholder="••••"
+                            aria-label="4-digit Host PIN"
+                            className="h-12 w-full rounded-xl border border-border bg-card px-4 text-center font-mono text-2xl font-bold tracking-[0.5em] text-foreground outline-none focus-visible:border-brand focus-visible:ring-2 focus-visible:ring-brand/30"
+                        />
+
+                        {pinError && (
+                            <div role="alert" className="flex items-center gap-2 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-700">
+                                <AlertCircle aria-hidden="true" className="size-4 shrink-0" />
+                                <span>{pinError}</span>
+                            </div>
+                        )}
+
+                        <button
+                            type="submit"
+                            disabled={isVerifyingPin || pinInput.length !== 4}
+                            className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-brand px-4 text-sm font-bold text-brand-foreground shadow-md transition-transform active:scale-[0.98] disabled:opacity-50"
+                        >
+                            <Lock aria-hidden="true" className="size-4" />
+                            <span>{isVerifyingPin ? 'Verifying…' : 'Unlock Bill'}</span>
+                        </button>
+                    </form>
+                ) : paymentSuccess ? (
                     <div role="status" className="animate-fadeIn space-y-3 py-12 text-center">
                         <div className="mx-auto flex size-16 items-center justify-center rounded-2xl bg-brand text-brand-foreground shadow-xl">
                             <Check aria-hidden="true" className="size-8 stroke-[3]" />
@@ -263,38 +366,40 @@ export function BillCheckoutDrawer({
                     </div>
                 ) : (
                     <>
-                        {/* How to pay: full bill, equal split, or by person */}
-                        <div role="group" aria-labelledby="split-label" className="space-y-2">
-                            <p id="split-label" className="text-xs font-bold tracking-wider text-muted-foreground uppercase">
-                                Choose How to Pay
-                            </p>
-                            <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-border/60 bg-muted p-1">
-                                {(
-                                    [
-                                        { tab: 'FULL', label: 'Full Bill' },
-                                        { tab: 'EQUAL', label: 'Split Equally' },
-                                        { tab: 'ITEMIZED', label: 'By Person' },
-                                    ] as { tab: SplitTab; label: string }[]
-                                ).map(({ tab, label }) => (
-                                    <button
-                                        key={tab}
-                                        type="button"
-                                        onClick={() => setSplitTab(tab)}
-                                        aria-pressed={splitTab === tab}
-                                        className={`min-h-11 rounded-xl px-2 text-sm font-semibold transition-colors active:scale-95 ${
-                                            splitTab === tab
-                                                ? 'bg-card text-foreground shadow-xs'
-                                                : 'text-muted-foreground hover:text-foreground'
-                                        }`}
-                                    >
-                                        {label}
-                                    </button>
-                                ))}
+                        {/* How to pay: full bill, equal split, or by person (Split Bill hidden in Host Mode) */}
+                        {!hostModeActive && (
+                            <div role="group" aria-labelledby="split-label" className="space-y-2">
+                                <p id="split-label" className="text-xs font-bold tracking-wider text-muted-foreground uppercase">
+                                    Choose How to Pay
+                                </p>
+                                <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-border/60 bg-muted p-1">
+                                    {(
+                                        [
+                                            { tab: 'FULL', label: 'Full Bill' },
+                                            { tab: 'EQUAL', label: 'Split Equally' },
+                                            { tab: 'ITEMIZED', label: 'By Person' },
+                                        ] as { tab: SplitTab; label: string }[]
+                                    ).map(({ tab, label }) => (
+                                        <button
+                                            key={tab}
+                                            type="button"
+                                            onClick={() => setSplitTab(tab)}
+                                            aria-pressed={splitTab === tab}
+                                            className={`min-h-11 rounded-xl px-2 text-sm font-semibold transition-colors active:scale-95 ${
+                                                splitTab === tab
+                                                    ? 'bg-card text-foreground shadow-xs'
+                                                    : 'text-muted-foreground hover:text-foreground'
+                                            }`}
+                                        >
+                                            {label}
+                                        </button>
+                                    ))}
+                                </div>
                             </div>
-                        </div>
+                        )}
 
                         {/* Equal split: number of diners */}
-                        {splitTab === 'EQUAL' && (
+                        {effectiveSplitTab === 'EQUAL' && (
                             <div className="flex items-center justify-between gap-3 rounded-2xl border border-border bg-muted/40 p-3.5">
                                 <div>
                                     <p className="text-sm font-semibold text-foreground">Split by Diners</p>
@@ -328,7 +433,7 @@ export function BillCheckoutDrawer({
                         )}
 
                         {/* By person: pick the diner to settle */}
-                        {splitTab === 'ITEMIZED' && (
+                        {effectiveSplitTab === 'ITEMIZED' && (
                             <div role="group" aria-labelledby="diner-label" className="space-y-2">
                                 <p id="diner-label" className="text-xs font-bold tracking-wider text-muted-foreground uppercase">
                                     Select Diner to Settle:
@@ -475,7 +580,7 @@ export function BillCheckoutDrawer({
             </div>
 
             {/* Pay button */}
-            {!paymentSuccess && (
+            {!paymentSuccess && !isGuestBlocked && !needsPinUnlock && (
                 <div className="shrink-0 border-t border-border bg-card p-4 pb-safe shadow-lg">
                     <button
                         type="button"

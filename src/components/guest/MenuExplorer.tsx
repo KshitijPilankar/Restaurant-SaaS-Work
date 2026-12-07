@@ -10,6 +10,7 @@ interface MenuExplorerProps {
     cartItems: CartItem[];
     currentGuestId: string | null;
     currentGuestName: string | null;
+    arePricesHidden?: boolean;
     onSelectDish: (dish: MenuItem) => void;
 }
 
@@ -38,6 +39,7 @@ export function MenuExplorer({
     categories,
     menuItems,
     cartItems,
+    arePricesHidden = false,
     onSelectDish,
 }: MenuExplorerProps) {
     const [searchQuery, setSearchQuery] = useState('');
@@ -226,9 +228,11 @@ export function MenuExplorer({
                                                     </button>
                                                 </h3>
 
-                                                <p className="font-mono text-[15px] font-bold text-foreground tabular-nums">
-                                                    ₹{dish.base_price}
-                                                </p>
+                                                {!arePricesHidden && (
+                                                    <p className="font-mono text-[15px] font-bold text-foreground tabular-nums">
+                                                        ₹{dish.base_price}
+                                                    </p>
+                                                )}
 
                                                 {dish.description && (
                                                     <p className="line-clamp-2 text-[13px] leading-snug text-muted-foreground">

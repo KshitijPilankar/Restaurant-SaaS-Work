@@ -1,8 +1,8 @@
 'use client';
 
 import React from 'react';
-import { Clock, ChefHat, CheckCircle2, Utensils, ArrowLeft, Receipt, Sparkles } from 'lucide-react';
-import { Order, OrderItem, Restaurant, RestaurantTable, OrderStatus } from '@/types/database';
+import { Clock, ChefHat, CheckCircle2, Utensils, ArrowLeft, Receipt, Sparkles, Crown, Lock } from 'lucide-react';
+import { Order, OrderItem, Restaurant, RestaurantTable, OrderStatus, HostModeType } from '@/types/database';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 
 interface OrderWithItems extends Order {
@@ -16,6 +16,10 @@ interface LiveOrderTrackerProps {
     isOpen: boolean;
     onClose: () => void;
     onOpenCheckout: () => void;
+    arePricesHidden?: boolean;
+    hostModeActive?: boolean;
+    isHost?: boolean;
+    hostModeType?: HostModeType | null;
 }
 
 const STATUS_STEPS: { status: OrderStatus; label: string; desc: string; icon: React.ElementType }[] = [
@@ -32,6 +36,10 @@ export function LiveOrderTracker({
     isOpen,
     onClose,
     onOpenCheckout,
+    arePricesHidden = false,
+    hostModeActive = false,
+    isHost = false,
+    hostModeType = null,
 }: LiveOrderTrackerProps) {
     // Sort newest first
     const sortedOrders = [...orders].sort(
@@ -207,9 +215,11 @@ export function LiveOrderTracker({
                                                 </span>
                                             )}
                                         </span>
-                                        <span className="font-mono tabular-nums">
-                                            ₹{order.status === 'CANCELLED' ? 0 : getBillableOrderSubtotal(order)}
-                                        </span>
+                                        {!arePricesHidden && (
+                                            <span className="font-mono tabular-nums">
+                                                ₹{order.status === 'CANCELLED' ? 0 : getBillableOrderSubtotal(order)}
+                                            </span>
+                                        )}
                                     </div>
 
                                     {order.order_items && order.order_items.length > 0 && (
@@ -236,9 +246,11 @@ export function LiveOrderTracker({
                                                                 <p className="text-xs text-muted-foreground italic">For {oi.ordered_by_name}</p>
                                                             )}
                                                         </div>
-                                                        <span className={`shrink-0 font-mono font-medium tabular-nums ${voided ? 'text-muted-foreground line-through' : 'text-foreground'}`}>
-                                                            ₹{voided ? 0 : Number(oi.unit_price) * oi.quantity}
-                                                        </span>
+                                                        {!arePricesHidden && (
+                                                            <span className={`shrink-0 font-mono font-medium tabular-nums ${voided ? 'text-muted-foreground line-through' : 'text-foreground'}`}>
+                                                                ₹{voided ? 0 : Number(oi.unit_price) * oi.quantity}
+                                                            </span>
+                                                        )}
                                                     </li>
                                                 );
                                             })}
@@ -261,18 +273,34 @@ export function LiveOrderTracker({
                     Order More Dishes
                 </button>
 
-                <button
-                    type="button"
-                    onClick={() => {
-                        onClose();
-                        onOpenCheckout();
-                    }}
-                    className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-brand px-3 text-sm font-bold text-brand-foreground shadow transition-transform active:scale-95"
-                >
-                    <Receipt aria-hidden="true" className="size-4" />
-                    <span>Pay Bill</span>
-                    <span className="font-mono tabular-nums">₹{grandTotal}</span>
-                </button>
+                {hostModeActive && !isHost ? (
+                    <div className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 text-xs font-bold text-amber-900">
+                        <Crown aria-hidden="true" className="size-4 shrink-0 text-amber-700" />
+                        <span>Hosted by Table Host</span>
+                    </div>
+                ) : (
+                    <button
+                        type="button"
+                        onClick={() => {
+                            onClose();
+                            onOpenCheckout();
+                        }}
+                        className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-brand px-3 text-sm font-bold text-brand-foreground shadow transition-transform active:scale-95"
+                    >
+                        {hostModeActive && hostModeType === 'pass_around' ? (
+                            <>
+                                <Lock aria-hidden="true" className="size-4" />
+                                <span>Unlock Bill</span>
+                            </>
+                        ) : (
+                            <>
+                                <Receipt aria-hidden="true" className="size-4" />
+                                <span>{hostModeActive ? 'Review & Pay Bill' : 'Pay Bill'}</span>
+                                {!arePricesHidden && <span className="font-mono tabular-nums">₹{grandTotal}</span>}
+                            </>
+                        )}
+                    </button>
+                )}
             </div>
         </BottomSheet>
     );
